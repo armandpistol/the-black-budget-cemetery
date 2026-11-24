@@ -1,6 +1,7 @@
+-- noinspection SqlNoDataSourceInspectionForFile,SqlResolveForFile
 -- stg_forensic_intelligence.sql
--- Unpacks Sector Alpha/Beta/Gamma JSONB structures and forward-fills missing coordinates
--- across multi-page archival documents using PostgreSQL window functions.
+-- Unpacks Sector Alpha/Beta/Gamma JSONB structures, forward-fills missing coordinates
+-- across multi-page archival documents, and enforces a Western-Hemisphere sign guardrail.
 
 with source as (
     select * from {{ source('raw', 'forensic_intelligence') }}
@@ -24,11 +25,11 @@ grouped as (
         -- Scalar & JSONB unpacked fields (Sector Alpha)
         nullif(lower(trim(craft_type)), 'unknown') as raw_craft_type,
         -- Clean human observer titles out of craft occupant_type
-         case
+        case
             when lower(sector_alpha->>'occupant_type') in ('unknown', 'pilot', 'witness role', 'none', '')
             then 'none observed'
             else sector_alpha->>'occupant_type'
-         end as occupant_type,
+        end as occupant_type,
         sector_alpha->'telemetry_matrix'->>'speed_mph' as reported_speed_mph,
         coalesce(
             sector_alpha->'telemetry_matrix'->>'total_sighting_duration',
@@ -62,18 +63,23 @@ healed as (
             'radar / administrative memo'
         ) as craft_type,
 
-       -- Window Forward-Fill: Continuation pages inherit Page 1 coordinates;
+        -- Window Forward-Fill: Continuation pages inherit Page 1 coordinates;
         -- National HQ assessments without a field city default to Pentagon/ODNI HQ (38.8719, -77.0563)
         coalesce(
             latitude,
             max(latitude) over (partition by case_group_id),
             38.8719
         ) as healed_latitude,
-        coalesce(
-            longitude,
-            max(longitude) over (partition by case_group_id),
-            -77.0563
-        ) as healed_longitude
+
+        -- Western-Hemisphere Longitude Guardrail:
+        -- If a North American record accidentally drops its '-' sign (landing between +66° and +125° East in China)
+        -- and is NOT an explicit Soviet/Asian target (e.g. Semipalatinsk), automatically flip it to West (-).
+        case
+            when coalesce(longitude, max(longitude) over (partition by case_group_id), -77.0563) between 66.0 and 125.0
+                 and not (upper(nara_id || ' ' || coalesce(document_title, '')) ~ '(SEMIPALATINSK|SOVIET|USSR|KAZAKH|RUSSIA|CHINA|TEHRAN|IRAN)')
+            then -1.0 * coalesce(longitude, max(longitude) over (partition by case_group_id), -77.0563)
+            else coalesce(longitude, max(longitude) over (partition by case_group_id), -77.0563)
+        end as healed_longitude
     from grouped
 )
 

@@ -1,11 +1,11 @@
 """
 archive_fetcher.py
 Automated Multi-Agency & Tri-Modal Archival Discovery Engine:
-- CIA CREST & Custom Rabbit-Hole Queue
+- Uncapped Manual Rabbit-Hole Queue (CIA CREST, NSA, DoW/WHS, AARO, DIA, International)
 - NARA Bulk Zips + Live NARA 'rg-collections' & 'uap-bulk-download' Scraper
 - FBI Vault Seed PDFs + Live 'vault.fbi.gov/unexplained-phenomenon' Auto-Crawler
 - Landmark Cold War Multi-Sector Dossiers (Sectors Alpha, Beta, Gamma)
-- NARA Catalog API v2 Sniper
+- NARA Catalog API v2 Tri-Modal Sniper (.pdf, .jpg, .png, .mp3, .wav, .mp4, .mov)
 """
 
 import io
@@ -15,7 +15,7 @@ import re
 import sys
 import textwrap
 import zipfile
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 from bs4 import BeautifulSoup
 import requests
@@ -28,18 +28,24 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.ingestion.supabase_loader import get_completed_nara_ids
 
 # =====================================================================
-# BLOCK 1: CIA CREST & CUSTOM RABBIT-HOLE QUEUE
+# BLOCK 1: UNCAPPED MANUAL RABBIT-HOLE QUEUE (Any Agency / Any Country / Tri-Modal)
+# Start the key with the agency prefix (e.g. 'cia_crest_', 'nsa_', 'dow_whs_', 'aaro_', 'uk_mod_')
+# and fetch_manual_rabbithole_queue() will auto-route it into its own agency folder.
 # =====================================================================
-CIA_CREST_SINGLE_PDF_URLS: Dict[str, str] = {
+MANUAL_RABBITHOLE_QUEUE: Dict[str, str] = {
     # CIA Office of Scientific Intelligence (OSI) 1952 Memo on Flying Saucers & Soviet Capabilities
     "cia_crest_osi_flying_saucers_1952": "https://www.cia.gov/readingroom/docs/DOC_0000015339.pdf",
     # CIA Intelligence Report on Unidentified Flying Objects over USSR / Sputnik Era Tracking
     "cia_crest_ussr_ufo_sputnik_report": "https://www.cia.gov/readingroom/docs/DOC_0000015463.pdf",
+    # Add future researched URLs below (NSA, DoW/WHS, AARO, DIA, UK MoD, etc. - .pdf, .jpg, .mp3, .mp4):
+    # "nsa_comint_ufo_draft_1980": "https://www.nsa.gov/...",
+    # "dow_whs_aatip_dir_memo": "https://www.esd.whs.mil/...",
+    # "aaro_uap_case_resolution_01": "https://www.aaro.mil/...",
 }
 
 # =====================================================================
 # BLOCK 2: NARA BULK ARCHIVES (Baseline Verified Zips)
-# Supplemented dynamically at runtime by discover_live_nara_archives() scraping rg-collections!
+# Supplemented dynamically at runtime by discover_live_nara_archives() scraping rg-collections.
 # =====================================================================
 NARA_BULK_ZIPS: Dict[str, str] = {
     "nara_493468579": "https://catalog.archives.gov/medialz/bulk-downloads/uaps/zips/electronic-records/493468579.zip",
@@ -50,7 +56,7 @@ NARA_BULK_ZIPS: Dict[str, str] = {
 
 # =====================================================================
 # BLOCK 3: FBI VAULT DIRECT PDF ARCHIVES (/at_download/file convention)
-# Supplemented dynamically at runtime by discover_fbi_vault_unexplained_pdfs()!
+# Supplemented dynamically at runtime by discover_fbi_vault_unexplained_pdfs().
 # =====================================================================
 DIRECT_PDF_URLS: Dict[str, str] = {
     "fbi_vault_roswell_part_01": "https://vault.fbi.gov/Roswell%20UFO/Roswell%20UFO%20Part%2001%20%28Final%29/at_download/file",
@@ -425,54 +431,134 @@ def discover_fbi_vault_unexplained_pdfs(max_topics: int = 8) -> Dict[str, str]:
     return discovered_pdfs
 
 
-def fetch_cia_crest_and_direct_pdfs(completed_ids: set, max_pdfs: int = 2) -> int:
+def _build_non_repeating_id(prefix: str, key: str) -> str:
     """
-    Progressively downloads single PDFs from BLOCK 1 (CIA CREST & CUSTOM RABBIT-HOLE QUEUE)
-    and BLOCK 3 (FBI Vault Auto-Crawler) into data/raw/ for Qwen 2.5-VL extraction.
+    Constructs a clean, non-repeating NARA/Archive ID by stripping any leading
+    key tokens that already appear in the archive prefix.
+    """
+    clean_prefix = prefix.upper().replace("_", "-")
+    clean_key = key.upper().replace("_", "-")
+    if clean_key.startswith(clean_prefix):
+        return clean_key
+
+    prefix_tokens = clean_prefix.split("-")
+    prefix_token_set = set(prefix_tokens)
+    key_tokens = clean_key.split("-")
+
+    idx = 0
+    while idx < len(key_tokens) and key_tokens[idx] in prefix_token_set:
+        idx += 1
+
+    remaining_key = "-".join(key_tokens[idx:])
+    return f"{clean_prefix}-{remaining_key}" if remaining_key else clean_prefix
+
+
+def _resolve_rabbithole_agency_folder(key: str) -> Tuple[str, str]:
+    """
+    Routes any manual research item in MANUAL_RABBITHOLE_QUEUE into its proper
+    agency subdirectory and ID prefix based on the key's leading agency tag.
+    """
+    k_low = key.lower()
+    if k_low.startswith("cia"):
+        return "cia_crest_pdfs", "CIA-CREST-PDFS"
+    if k_low.startswith("nsa"):
+        return "nsa_foia", "NSA-FOIA"
+    if k_low.startswith(("dow", "whs", "dod")):
+        return "dow_whs_foia", "DOW-WHS-FOIA"
+    if k_low.startswith("aaro"):
+        return "aaro_uap", "AARO-UAP"
+    if k_low.startswith("dia"):
+        return "dia_foia", "DIA-FOIA"
+    if k_low.startswith("usaf"):
+        return "usaf_foia", "USAF-FOIA"
+    if k_low.startswith("fbi"):
+        return "fbi_vault", "FBI-VAULT"
+    # Automatic fallback for any international or custom agency prefix (e.g. 'uk_mod_...', 'geipan_...')
+    first_token = k_low.split("_")[0] if "_" in k_low else "custom"
+    folder = f"{first_token}_foia"
+    return folder, folder.upper().replace("_", "-")
+
+
+def fetch_manual_rabbithole_queue(completed_ids: set) -> int:
+    """
+    UNCAPPED Manual Research Queue (BLOCK 1):
+    Downloads 100% of any new URLs added by the engineer to MANUAL_RABBITHOLE_QUEUE
+    (CIA CREST, NSA, DoW/WHS, AARO, DIA, International, etc. across .pdf, .jpg, .mp3, .mp4)
+    without counting against the automated FBI/NARA scraper quotas.
+    """
+    headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"}
+    supported_exts = (".pdf", ".jpg", ".jpeg", ".png", ".mp3", ".wav", ".m4a", ".mp4", ".mov")
+    staged = 0
+
+    for key, url in MANUAL_RABBITHOLE_QUEUE.items():
+        folder_name, prefix = _resolve_rabbithole_agency_folder(key)
+        url_path = url.split("?")[0].lower()
+        ext = next((e for e in supported_exts if url_path.endswith(e)), ".pdf")
+
+        legacy_id = f"{prefix}-{key.upper().replace('_', '-')}"
+        clean_id = _build_non_repeating_id(prefix, key)
+        dest_file = PROJECT_ROOT / "data" / "raw" / folder_name / f"{key}{ext}"
+
+        if legacy_id in completed_ids or clean_id in completed_ids or dest_file.exists():
+            continue
+
+        print(f"[*] Pulling Manual Rabbit-Hole Target [{prefix}]: {key} ({ext})...")
+        try:
+            resp = requests.get(url, headers=headers, timeout=60)
+            if resp.status_code == 200 and len(resp.content) > 256:
+                dest_file.parent.mkdir(parents=True, exist_ok=True)
+                dest_file.write_bytes(resp.content)
+                print(f"  [+] Staged Rabbit-Hole Target: {dest_file.name} -> {clean_id}")
+                staged += 1
+        except Exception as exc:
+            print(f"  [!] Deferred Rabbit-Hole Target {key}: {exc}")
+
+    return staged
+
+
+def fetch_fbi_vault_pdfs(completed_ids: set, max_pdfs: int = 2) -> int:
+    """
+    Automated FBI Vault Crawler (BLOCK 3):
+    Capped at `max_pdfs` (default 2) per scheduled run so it mixes evenly with NARA.
     """
     headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"}
     staged = 0
+    fbi_urls = discover_fbi_vault_unexplained_pdfs()
 
-    # Combine Block 1 (CIA CREST & Custom PDFs) and Block 3 (FBI Vault auto-discovered PDFs)
-    combined_queues = [
-        ("cia_crest_pdfs", "CIA-CREST-PDFS", CIA_CREST_SINGLE_PDF_URLS),
-        ("fbi_vault", "FBI-VAULT", discover_fbi_vault_unexplained_pdfs()),
-    ]
+    for key, url in fbi_urls.items():
+        if staged >= max_pdfs:
+            return staged
+        legacy_id = f"FBI-VAULT-{key.upper().replace('_', '-')}"
+        clean_id = _build_non_repeating_id("FBI-VAULT", key)
+        dest_file = PROJECT_ROOT / "data" / "raw" / "fbi_vault" / f"{key}.pdf"
 
-    for folder_name, prefix, url_map in combined_queues:
-        for key, url in url_map.items():
-            if staged >= max_pdfs:
-                return staged
-            record_id = f"{prefix}-{key.upper().replace('_', '-')}"
-            dest_file = PROJECT_ROOT / "data" / "raw" / folder_name / f"{key}.pdf"
+        if legacy_id in completed_ids or clean_id in completed_ids or dest_file.exists():
+            continue
 
-            if record_id in completed_ids or dest_file.exists():
-                continue
-
-            print(f"[*] Pulling FOIA PDF [{prefix}]: {key}...")
-            try:
-                resp = requests.get(url, headers=headers, timeout=60)
-                if resp.status_code == 200 and b"%PDF" in resp.content[:15]:
-                    dest_file.parent.mkdir(parents=True, exist_ok=True)
-                    dest_file.write_bytes(resp.content)
-                    print(f"  [+] Staged FOIA PDF: {dest_file.name} ({record_id})")
-                    staged += 1
-            except Exception as exc:
-                print(f"  [!] Deferred {key}: {exc}")
+        print(f"[*] Pulling Automated FBI Vault PDF: {key}...")
+        try:
+            resp = requests.get(url, headers=headers, timeout=60)
+            if resp.status_code == 200 and b"%PDF" in resp.content[:15]:
+                dest_file.parent.mkdir(parents=True, exist_ok=True)
+                dest_file.write_bytes(resp.content)
+                print(f"  [+] Staged FBI Vault PDF: {dest_file.name} ({clean_id})")
+                staged += 1
+        except Exception as exc:
+            print(f"  [!] Deferred FBI PDF {key}: {exc}")
 
     return staged
 
 
 def fetch_via_nara_catalog_api(completed_ids: set, max_records: int = 2) -> int:
     """
-    Activates automatically once NARA_API_KEY is added to .env.
-    Queries NARA Catalog API v2 across Record Group 615, RG 341 (USAF), RG 263 (CIA), & RG 373 (DIA).
+    Queries NARA Catalog API v2 across RG 615, RG 341 (USAF), RG 263 (CIA), & RG 373 (DIA).
+    Supports Tri-Modal digital objects: Documents (.pdf/.jpg/.png), Audio (.mp3/.wav), and Video (.mp4/.mov).
     """
     api_key = os.getenv("NARA_API_KEY", "").strip()
     if not api_key or api_key == "your_nara_api_key_here":
         return 0
 
-    print("[*] NARA_API_KEY detected! Querying live NARA Catalog API v2 (RG 615 & Agency RGs)...")
+    print("[*] NARA_API_KEY active! Querying live NARA Catalog API v2 (RG 615, USAF RG 341, DIA RG 373)...")
     api_url = "https://catalog.archives.gov/api/v2/records/search"
     headers = {
         "Content-Type": "application/json",
@@ -487,6 +573,7 @@ def fetch_via_nara_catalog_api(completed_ids: set, max_records: int = 2) -> int:
         "limit": 25,
     }
 
+    supported_tri_modal_exts = (".jpg", ".jpeg", ".png", ".pdf", ".mp3", ".wav", ".m4a", ".mp4", ".mov")
     staged = 0
     try:
         resp = requests.get(api_url, headers=headers, params=params, timeout=30)
@@ -497,7 +584,7 @@ def fetch_via_nara_catalog_api(completed_ids: set, max_records: int = 2) -> int:
             objects = hit.get("_source", {}).get("digitalObjects", [])
             for obj in objects:
                 obj_url = obj.get("objectUrl", "")
-                if not obj_url.lower().endswith((".jpg", ".jpeg", ".png", ".pdf")):
+                if not obj_url.lower().endswith(supported_tri_modal_exts):
                     continue
                 ext = pathlib.Path(obj_url).suffix.lower()
                 record_id = f"NARA-API-RG615-{na_id}"
@@ -506,11 +593,11 @@ def fetch_via_nara_catalog_api(completed_ids: set, max_records: int = 2) -> int:
                 if record_id in completed_ids or dest_file.exists():
                     continue
 
-                file_resp = requests.get(obj_url, timeout=45)
+                file_resp = requests.get(obj_url, timeout=60)
                 file_resp.raise_for_status()
                 dest_file.parent.mkdir(parents=True, exist_ok=True)
                 dest_file.write_bytes(file_resp.content)
-                print(f"  [+] Sniped individual NARA API record: {record_id}")
+                print(f"  [+] Sniped NARA API Tri-Modal record ({ext}): {record_id}")
                 staged += 1
                 if staged >= max_records:
                     return staged
@@ -520,7 +607,7 @@ def fetch_via_nara_catalog_api(completed_ids: set, max_records: int = 2) -> int:
 
 
 def fetch_nara_bulk_sample(series_key: str, zip_url: str, completed_ids: set, max_extract: int = 1) -> int:
-    """Streams a NARA UAP zip into RAM and unpacks up to `max_extract` new files safely."""
+    """Streams a NARA UAP zip into RAM and unpacks up to `max_extract` new tri-modal files safely."""
     target_dir = PROJECT_ROOT / "data" / "raw" / series_key
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -533,7 +620,6 @@ def fetch_nara_bulk_sample(series_key: str, zip_url: str, completed_ids: set, ma
         print(f"  [!] Network warning on {series_key}: {exc}")
         return 0
 
-    # Safe-Fire Guard: verify the HTTP response is actually a binary .zip before opening
     zip_buffer = io.BytesIO(resp.content)
     if not zipfile.is_zipfile(zip_buffer):
         print(f"  [!] Skipping {series_key}: remote URL returned HTML instead of a .zip archive.")
@@ -550,14 +636,15 @@ def fetch_nara_bulk_sample(series_key: str, zip_url: str, completed_ids: set, ma
 
             archive_prefix = series_key.upper().replace("_", "-")
             clean_stem = member_path.stem.replace("_", "-").upper()
-            record_id = f"{archive_prefix}-{clean_stem}"
+            legacy_id = f"{archive_prefix}-{clean_stem}"
+            clean_id = _build_non_repeating_id(archive_prefix, clean_stem)
 
             dest_file = target_dir / member_path.name
-            if record_id in completed_ids or dest_file.exists():
+            if legacy_id in completed_ids or clean_id in completed_ids or dest_file.exists():
                 continue
 
             dest_file.write_bytes(zf.read(member.filename))
-            print(f"  [+] Staged new NARA file: {dest_file.name} ({record_id})")
+            print(f"  [+] Staged new NARA Bulk file: {dest_file.name} ({clean_id})")
             extracted_count += 1
             if extracted_count >= max_extract:
                 break
@@ -567,26 +654,25 @@ def fetch_nara_bulk_sample(series_key: str, zip_url: str, completed_ids: set, ma
 
 def run_multi_sector_discovery(max_new_files_per_run: int = 5) -> int:
     """
-    Progressive Discovery Engine:
-    Each run checks Supabase raw.ingestion_manifest, skips all completed records,
-    and stages up to `max_new_files_per_run` new records across Blocks 1 through 5.
+    Progressive Multi-Agency Discovery Engine:
+    - Always stages 100% of any manually added URLs in MANUAL_RABBITHOLE_QUEUE (uncapped).
+    - Splits automated quota across FBI Vault (max 2), NARA Catalog API v2 (max 2), and NARA Bulk Zips.
     """
     completed_ids = get_completed_nara_ids()
     raw_root = PROJECT_ROOT / "data" / "raw"
     newly_staged = 0
 
-    print(f"[*] Starting Progressive Multi-Agency Sweep (Target quota: {max_new_files_per_run} new files)...")
+    print(f"[*] Starting Progressive Multi-Agency Sweep (Automated quota: {max_new_files_per_run} files + Uncapped Manual Rabbit-Hole Queue)...")
 
-    # 1. Sweep Landmark Cold War FOIA Dossiers (Sectors Alpha, Beta, Gamma)
+    # 1. Verify Landmark Cold War FOIA Dossiers (Sectors Alpha, Beta, Gamma)
     for item in DECLASSIFIED_FOIA_RECORDS:
-        if newly_staged >= max_new_files_per_run:
-            break
         archive_prefix = item["folder"].upper().replace("_", "-")
         clean_stem = pathlib.Path(item["filename"]).stem.replace("_", "-").upper()
-        record_id = f"{archive_prefix}-{clean_stem}"
+        legacy_id = f"{archive_prefix}-{clean_stem}"
+        clean_id = _build_non_repeating_id(archive_prefix, clean_stem)
         out_path = raw_root / item["folder"] / item["filename"]
 
-        if record_id in completed_ids or out_path.exists():
+        if legacy_id in completed_ids or clean_id in completed_ids or out_path.exists():
             continue
 
         render_archival_foia_scan(
@@ -595,24 +681,29 @@ def run_multi_sector_discovery(max_new_files_per_run: int = 5) -> int:
             body=item["body"],
             out_path=out_path,
         )
-        print(f"  [+] Staged Landmark FOIA Dossier: {record_id}")
+        print(f"  [+] Staged Landmark FOIA Dossier: {clean_id}")
         newly_staged += 1
 
-    # 2. Sweep Block 1 (CIA CREST & Custom Rabbit-Hole PDFs) & Block 3 (FBI Vault Auto-Crawler)
+    # 2. UNCAPPED Manual Multi-Agency Rabbit-Hole Queue (Block 1: CIA, NSA, DoW/WHS, AARO, etc.)
+    manual_staged = fetch_manual_rabbithole_queue(completed_ids=completed_ids)
+
+    # 3. Automated FBI Vault Crawler (Block 3 — Capped at 2 PDFs so NARA always gets slots)
     if newly_staged < max_new_files_per_run:
-        newly_staged += fetch_cia_crest_and_direct_pdfs(
+        fbi_quota = min(2, max_new_files_per_run - newly_staged)
+        newly_staged += fetch_fbi_vault_pdfs(
             completed_ids=completed_ids,
-            max_pdfs=max_new_files_per_run - newly_staged,
+            max_pdfs=fbi_quota,
         )
 
-    # 3. Snipe individual RG 615 / Agency RG cases via NARA Catalog API v2
+    # 4. Automated NARA Catalog API v2 Sniper (Block 5 — USAF RG 341, DIA RG 373, RG 615 — Capped at 2)
     if newly_staged < max_new_files_per_run:
+        nara_api_quota = min(2, max_new_files_per_run - newly_staged)
         newly_staged += fetch_via_nara_catalog_api(
             completed_ids=completed_ids,
-            max_records=max_new_files_per_run - newly_staged,
+            max_records=nara_api_quota,
         )
 
-    # 4. Dynamically scrape NARA 'rg-collections', 'rg-615', & Bulk Page
+    # 5. Automated NARA Live Bulk Zips (Block 2 — fills remaining slots)
     if newly_staged < max_new_files_per_run:
         live_nara_zips = discover_live_nara_archives(max_zip_mb=60.0)
         for series_key, zip_url in live_nara_zips.items():
@@ -625,8 +716,9 @@ def run_multi_sector_discovery(max_new_files_per_run: int = 5) -> int:
                 max_extract=1,
             )
 
-    print(f"[+] Progressive sweep complete. Newly staged files ready for extraction: {newly_staged}")
-    return newly_staged
+    total_staged = newly_staged + manual_staged
+    print(f"[+] Progressive sweep complete. Newly staged files ready for extraction: {total_staged} (Automated: {newly_staged}, Manual Rabbit-Hole: {manual_staged})")
+    return total_staged
 
 
 if __name__ == "__main__":

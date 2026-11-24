@@ -7,6 +7,7 @@ constructs PostGIS geography points, and executes atomic upserts into Supabase v
 import os
 import pathlib
 import sys
+from collections import defaultdict, deque
 from typing import List, Optional
 
 from dotenv import load_dotenv
@@ -210,39 +211,84 @@ def get_completed_nara_ids() -> set:
         conn.close()
 
 
+def build_clean_record_id(archive_folder: str, clean_stem: str) -> str:
+    """
+    Constructs a clean, non-repeating NARA/Archive ID by stripping any leading
+    stem tokens that already appear in the archive_folder prefix.
+    """
+    if clean_stem.startswith(archive_folder):
+        return clean_stem
+
+    folder_tokens = archive_folder.split("-")
+    folder_token_set = set(folder_tokens)
+    stem_tokens = clean_stem.split("-")
+
+    # Strip leading tokens from stem_tokens if they already exist inside archive_folder
+    idx = 0
+    while idx < len(stem_tokens) and stem_tokens[idx] in folder_token_set:
+        idx += 1
+
+    remaining_stem = "-".join(stem_tokens[idx:])
+    return f"{archive_folder}-{remaining_stem}" if remaining_stem else archive_folder
+
+
+def interleave_files_by_agency(files: List[pathlib.Path]) -> List[pathlib.Path]:
+    """
+    Reorders candidate files in a Round-Robin cycle across archive subdirectories.
+    Why: Ensures scheduled runs mix NARA, FBI Vault, CIA CREST, DIA, and USAF cases evenly
+    instead of draining one agency folder alphabetically before touching the next.
+    """
+    buckets = defaultdict(deque)
+    for f in sorted(files):
+        buckets[f.parent.name].append(f)
+
+    interleaved: List[pathlib.Path] = []
+    active_queues = [buckets[k] for k in sorted(buckets.keys())]
+    while any(active_queues):
+        for q in active_queues:
+            if q:
+                interleaved.append(q.popleft())
+    return interleaved
+
+
 def run_incremental_batch(raw_root: Optional[pathlib.Path] = None) -> int:
     """
-    Scans data/raw/ subdirectories for archival files (.jpg, .png, .pdf), skips any record
-    already marked COMPLETED in raw.ingestion_manifest, and ingests only new/pending files.
+    Scans data/raw/ subdirectories for archival files (.jpg, .png, .pdf), interleaves them
+    round-robin across agencies, skips any record already marked COMPLETED in
+    raw.ingestion_manifest, and ingests only new/pending files.
     """
     target_root = raw_root or (PROJECT_ROOT / "data" / "raw")
     completed_ids = get_completed_nara_ids()
     print(f"[*] Manifest Radar: {len(completed_ids)} records already COMPLETED in Supabase Vault.")
 
     # Discover all supported archival files across data/raw/ subdirectories (excluding private_library)
-    candidate_files = sorted(
-        [
-            f for f in target_root.rglob("*")
-            if f.is_file()
-            and f.suffix.lower() in (".jpg", ".jpeg", ".png", ".pdf", ".mp3", ".wav", ".m4a", ".mp4", ".mov")
-            and "private_library" not in f.parts
-        ]
-    )
+    raw_candidates = [
+        f for f in target_root.rglob("*")
+        if f.is_file()
+        and f.suffix.lower() in (".jpg", ".jpeg", ".png", ".pdf", ".mp3", ".wav", ".m4a", ".mp4", ".mov")
+        and "private_library" not in f.parts
+    ]
+
+    # Mix files round-robin across archive folders (CIA -> DIA -> FBI -> NARA -> USAF)
+    candidate_files = interleave_files_by_agency(raw_candidates)
 
     newly_ingested = 0
     for file_path in candidate_files:
         archive_folder = file_path.parent.name.upper().replace("_", "-")
         clean_stem = file_path.stem.replace("_", "-").upper()
-        record_id = f"{archive_folder}-{clean_stem}"
 
-        if record_id in completed_ids:
-            print(f"  [SKIP] {record_id} ({file_path.name}) already in Vault.")
+        legacy_id = f"{archive_folder}-{clean_stem}"
+        clean_id = build_clean_record_id(archive_folder, clean_stem)
+
+        # Skip if EITHER the legacy stuttering ID or the new clean ID is already COMPLETED
+        if legacy_id in completed_ids or clean_id in completed_ids:
+            print(f"  [SKIP] {clean_id} ({file_path.name}) already in Vault.")
             continue
 
-        print(f"\n=== [NEW TARGET] Ingesting {file_path.name} -> {record_id} ===")
+        print(f"\n=== [NEW TARGET // {archive_folder}] Ingesting {file_path.name} -> {clean_id} ===")
         ingest_single_document(
             source_path=str(file_path),
-            nara_id=record_id,
+            nara_id=clean_id,
             source_archive=archive_folder,
         )
         newly_ingested += 1

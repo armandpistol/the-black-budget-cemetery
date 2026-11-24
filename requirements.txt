@@ -14,3 +14,4 @@ gradio
 plotly
 pandas
 llama-index-core
+reverse_geocoder

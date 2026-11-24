@@ -16,6 +16,7 @@ import tempfile
 from typing import List
 
 import cv2
+import numpy as np
 import requests
 from litellm import completion, transcription
 from pdf2image import convert_from_bytes, convert_from_path
@@ -75,12 +76,54 @@ def extract_video_keyframes_to_ram(video_path: str, num_frames: int = 3) -> List
     return keyframes
 
 
+def _score_page_information_density(img: Image.Image) -> float:
+    """
+    Computes an optical 'ink density' score for a rendered PDF page in RAM.
+    Why: Declassified cover sheets and title pages are ~96% empty background with
+    a few giant words. Real forensic narrative pages have 8% to 35% ink coverage.
+    """
+    gray = np.array(img.convert("L"), dtype=np.float32)
+    # Calculate fraction of pixels darker than mid-gray threshold (185 out of 255)
+    ink_ratio = float(np.mean(gray < 185.0))
+    # Penalize near-blank cover sheets (< 3.5% ink) and solid black redacted blocks (> 65% ink)
+    if ink_ratio < 0.035 or ink_ratio > 0.65:
+        return ink_ratio * 0.1
+    return ink_ratio
+
+
+def select_forensic_pdf_pages(pages: List[Image.Image], target_count: int = 1) -> List[Image.Image]:
+    """
+    Given candidate PDF pages (1..6), skips sparse bureaucratic cover sheets on multi-page
+    files and selects the highest-density forensic narrative page(s) to protect VRAM.
+    """
+    if len(pages) <= 1:
+        return pages
+
+    # Score every candidate page; give interior pages (Page 2+) a slight priority boost
+    # over Page 1 so title covers lose.
+    scored = []
+    for idx, p in enumerate(pages):
+        base_score = _score_page_information_density(p)
+        interior_bonus = 1.25 if idx >= 1 else 0.85
+        scored.append((base_score * interior_bonus, idx, p))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    chosen = [item[2] for item in scored[:max(1, target_count)]]
+    chosen_indices = [item[1] + 1 for item in scored[:max(1, target_count)]]
+    print(f"  [Forensic Page Sniper] Scanned {len(pages)} PDF pages -> Locked onto Page(s) {chosen_indices} (bypassed cover sheet).")
+    return chosen
+
+
 def load_visual_pages_into_ram(source: str, dpi: int = 150, max_pages: int = 1) -> List[Image.Image]:
     """
     Amphibious visual loader: accepts local or HTTP (.pdf, .jpg, .png, .mp4, .mov)
     and returns a list of PIL.Image objects in memory.
+    For PDFs, scans up to the first 6 pages to bypass empty bureaucratic cover sheets
+    while still returning `max_pages` (default 1) to protect 6GB GTX 1660 Ti VRAM.
     """
     lower_src = source.lower()
+    # Scan up to 6 pages in RAM so the density sniper can skip Page 1-2 cover sheets
+    scan_window = max(max_pages, 6)
 
     # Branch 1: Remote HTTP/HTTPS URL streaming
     if source.startswith(("http://", "https://")):
@@ -94,7 +137,8 @@ def load_visual_pages_into_ram(source: str, dpi: int = 150, max_pages: int = 1) 
                 tmp_vid.flush()
                 return extract_video_keyframes_to_ram(tmp_vid.name)
         if lower_src.endswith(".pdf") or b"%PDF" in resp.content[:10]:
-            return convert_from_bytes(resp.content, dpi=dpi, first_page=1, last_page=max_pages)
+            candidate_pages = convert_from_bytes(resp.content, dpi=dpi, first_page=1, last_page=scan_window)
+            return select_forensic_pdf_pages(candidate_pages, target_count=max_pages)
         return [Image.open(io.BytesIO(resp.content))]
 
     # Branch 2: Local archive file (.pdf, .jpg, .png, .mp4)
@@ -104,7 +148,8 @@ def load_visual_pages_into_ram(source: str, dpi: int = 150, max_pages: int = 1) 
     if lower_src.endswith(VIDEO_EXTENSIONS):
         return extract_video_keyframes_to_ram(source)
     if lower_src.endswith(".pdf"):
-        return convert_from_path(source, dpi=dpi, first_page=1, last_page=max_pages)
+        candidate_pages = convert_from_path(source, dpi=dpi, first_page=1, last_page=scan_window)
+        return select_forensic_pdf_pages(candidate_pages, target_count=max_pages)
     return [Image.open(source)]
 
 

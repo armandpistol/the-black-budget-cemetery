@@ -393,7 +393,7 @@ TELETYPE_ENGINE_HEAD = """
 <script>
 (function() {
     document.documentElement.classList.add("dark");
-        if (document.body) document.body.classList.add("dark");
+    if (document.body) document.body.classList.add("dark");
     window._reaperLastRunId = "";
     window._reaperQueueToken = 0;
 
@@ -419,10 +419,25 @@ TELETYPE_ENGINE_HEAD = """
         return new Promise(resolve => setTimeout(resolve, ms));
     }
 
+    function trackCursorViewport(cursorEl) {
+        if (!cursorEl) return;
+        const rect = cursorEl.getBoundingClientRect();
+        const viewHeight = window.innerHeight || document.documentElement.clientHeight;
+        // If the active cursor approaches the bottom 15% of the viewport, advance scroll immediately
+        // ('behavior: auto' prevents 24ms keystrokes from canceling unfinished smooth-scroll animations)
+        if (rect.bottom > viewHeight - 90) {
+            window.scrollBy({ top: (rect.bottom - (viewHeight - 120)), left: 0, behavior: "auto" });
+            cursorEl.scrollIntoView({ behavior: "auto", block: "nearest" });
+        }
+    }
+
     async function runSequentialTeletypeQueue(agents, queueToken) {
         const screen = document.getElementById("reaper-teletype-screen");
         if (!screen) return;
         screen.innerHTML = "";
+
+        // Bring the console housing into view as soon as the sequence fires
+        screen.scrollIntoView({ behavior: "smooth", block: "start" });
 
         for (let idx = 0; idx < agents.length; idx++) {
             if (window._reaperQueueToken !== queueToken) return;
@@ -460,13 +475,14 @@ TELETYPE_ENGINE_HEAD = """
                 accumulated += tokens[t];
                 contentSpan.innerHTML = accumulated;
 
-                if (t % 25 === 0) {
-                    block.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                if (t % 12 === 0) {
+                    trackCursorViewport(cursorSpan);
                 }
                 // 24ms per character (~40 chars/sec) for deliberate Cold War teletype readability
                 await sleep(24);
             }
 
+            trackCursorViewport(cursorSpan);
             body.classList.remove("typing-active");
             if (idx < agents.length - 1) {
                 cursorSpan.remove();
@@ -553,15 +569,80 @@ SECTOR_COLOR_MAP = {
     SECTOR_GAMMA_LABEL: "#9D43FA",
 }
 
+
+try:
+    import reverse_geocoder as rg
+except ImportError:
+    rg = None
+
+
 def classify_record_sector(row: pd.Series) -> str:
-    """Maps raw archive codes into the 3 exact Agent Channel Routing labels."""
+    """
+    Maps raw archive codes and titles (including CIA, DIA, USAF, FBI, NSA, DoW/WHS, AARO)
+    into the 3 exact Agent Channel Routing labels.
+    """
     archive = str(row.get("source_archive", "")).upper()
     title = str(row.get("document_title", "")).upper()
-    if any(k in archive or k in title for k in ("MKULTRA", "STARGATE", "SCANATE", "SUNSTREAK", "BLUEBIRD", "ARTICHOKE", "MKDELTA", "HILL")):
+    if any(
+        k in archive or k in title
+        for k in ("MKULTRA", "STARGATE", "SCANATE", "SUNSTREAK", "BLUEBIRD", "ARTICHOKE", "MKDELTA", "MKOFTEN", "HILL", "PSYCH")
+    ):
         return SECTOR_BETA_LABEL
-    if any(k in archive or k in title for k in ("ROBERTSON", "MAJESTIC", "68875395", "595175", "493468579")):
+    if any(
+        k in archive or k in title
+        for k in ("ROBERTSON", "MAJESTIC", "NSA", "WHS", "COUNTERINTEL", "REDACT", "68875395", "595175", "493468579")
+    ):
         return SECTOR_GAMMA_LABEL
     return SECTOR_ALPHA_LABEL
+
+
+def resolve_tactical_theater(row: pd.Series) -> str:
+    """
+    1. Checks for specific Cold War classified facility names first (e.g. Area 51, Fort Detrick).
+    2. For ANY other coordinate on Earth (present or future ingestions), automatically resolves
+       the exact 'City, State/Province // Country' offline via reverse_geocoder KD-Tree.
+    """
+    try:
+        lat = float(row.get("latitude", 0.0))
+        lon = float(row.get("longitude", 0.0))
+    except (ValueError, TypeError):
+        return "Unresolved Geodetic Sector"
+
+    nara_id = str(row.get("nara_id", "")).upper()
+    title = str(row.get("document_title", "")).upper()
+
+    # Tier 1: Special Black-Budget Facility Callouts (attaches military base/lab name to the city)
+    if "MONTREAL" in nara_id or (45.0 <= lat <= 46.2 and -74.5 <= lon <= -73.0):
+        return "Montreal, Quebec // CA (Allan Memorial Inst.)"
+    if "TEHRAN" in nara_id or "TEHRAN" in title:
+        return "Tehran // IR (Mehrabad Air Base)"
+    if "RENDLESHAM" in nara_id or "WOODBRIDGE" in title:
+        return "Suffolk, England // GB (RAF Bentwaters)"
+    if "SEMIPALATINSK" in nara_id:
+        return "Semipalatinsk // KZ (Soviet Test Site)"
+    if "WRIGHT" in nara_id or (39.7 <= lat <= 39.9 and -84.2 <= lon <= -83.9):
+        return "Dayton, Ohio // US (Wright-Patterson AFB)"
+    if "DETRICK" in nara_id:
+        return "Frederick, Maryland // US (Fort Detrick Bio-Div)"
+    if "MENLO" in nara_id or "SCANATE" in nara_id:
+        return "Menlo Park, California // US (SRI International)"
+
+    # Tier 2: Automatic Global Offline Reverse Geocoder (Covers 100% of current & future cities)
+    if rg is not None and (lat != 0.0 or lon != 0.0):
+        try:
+            # mode=1 runs single-threaded in-memory lookup in <1ms without multiprocessing overhead
+            hit = rg.search((lat, lon), mode=1)[0]
+            city = hit.get("name", "Unknown")
+            state = hit.get("admin1", "")
+            country = hit.get("cc", "")
+            if state:
+                return f"{city}, {state} // {country}"
+            return f"{city} // {country}"
+        except Exception:
+            pass
+
+    # Tier 3: Failsafe coordinate fallback if library is missing
+    return f"Geodetic Sector ({lat:.2f}°, {lon:.2f}°)"
 
 
 def fetch_vault_dataframe(deduplicate_pages: bool = True) -> pd.DataFrame:
@@ -611,21 +692,23 @@ def build_postgis_radar_map() -> Tuple[object, str]:
     if df.empty:
         return None, "NO TELEMETRY RECORDS IN VAULT"
 
+    # Enrich each row with a human-readable City / Facility / Country label
+    df["tactical_theater"] = df.apply(resolve_tactical_theater, axis=1)
+
     fig = px.scatter_geo(
         df,
         lat="latitude",
         lon="longitude",
         hover_name="document_title",
-        hover_data={
-            "nara_id": True,
-            "intelligence_sector": True,
-            "craft_type": True,
-            "occupant_type": True,
-            "linguistic_stress_score": True,
-            "redaction_fingerprint": True,
-            "latitude": ":.4f",
-            "longitude": ":.4f",
-        },
+        custom_data=[
+            "tactical_theater",
+            "intelligence_sector",
+            "nara_id",
+            "craft_type",
+            "occupant_type",
+            "redaction_fingerprint",
+            "linguistic_stress_score",
+        ],
         color="intelligence_sector",
         category_orders={"intelligence_sector": SECTOR_ORDER},
         color_discrete_map=SECTOR_COLOR_MAP,
@@ -633,6 +716,22 @@ def build_postgis_radar_map() -> Tuple[object, str]:
         size_max=18,
         projection="equirectangular",
         title="POSTGIS SRID-4326 // GLOBAL 3-SECTOR ANOMALY & BLACK-BUDGET RADAR",
+    )
+
+    # Clean Military HUD Hover Template (replaces raw variable=value strings)
+    fig.update_traces(
+        hovertemplate=(
+            "<b>%{hovertext}</b><br><br>"
+            "<b>LOCATION / THEATER:</b> %{customdata[0]}<br>"
+            "<b>GEODETIC COORDS:</b> %{lat:.4f}°, %{lon:.4f}°<br>"
+            "<b>SECTOR CHANNEL:</b> %{customdata[1]}<br>"
+            "<b>NARA / ARCHIVE ID:</b> %{customdata[2]}<br>"
+            "<b>CRAFT PROFILE:</b> %{customdata[3]}<br>"
+            "<b>OCCUPANTS:</b> %{customdata[4]}<br>"
+            "<b>REDACTION:</b> %{customdata[5]}<br>"
+            "<b>STRESS SCORE:</b> %{customdata[6]} / 10"
+            "<extra></extra>"
+        )
     )
 
     fig.update_geos(
@@ -660,16 +759,18 @@ def build_postgis_radar_map() -> Tuple[object, str]:
         paper_bgcolor="#0A0907",
         plot_bgcolor="#0A0907",
         font=dict(family="IBM Plex Mono, monospace", color="#d6d1c7", size=12),
-        margin=dict(l=0, r=0, t=42, b=0),
-        height=700,
+        # Bottom margin reserves clean space so the horizontal legend never clips on left/right edges
+        margin=dict(l=8, r=8, t=42, b=52),
+        height=720,
         legend=dict(
-            title="INTELLIGENCE SECTOR:",
+            title=dict(text="SECTOR:", font=dict(size=10.5, color="#9c8f7f")),
+            font=dict(family="IBM Plex Mono, monospace", size=10.5, color="#d6d1c7"),
             bgcolor="rgba(13, 11, 9, 0.94)",
             bordercolor="#28211b",
             borderwidth=1,
             orientation="h",
-            yanchor="bottom",
-            y=0.02,
+            yanchor="top",
+            y=-0.02,
             xanchor="center",
             x=0.5,
         ),
@@ -720,6 +821,7 @@ def inspect_case_dossier(selection: str) -> Tuple[str, str, object]:
 
     sector_str = str(row["intelligence_sector"])
     sector_color = SECTOR_COLOR_MAP.get(sector_str, "#9D43FA")
+    theater_str = resolve_tactical_theater(row)
 
     dossier_header_html = f"""
     <div class="tactical-hud-chassis">
@@ -743,8 +845,8 @@ def inspect_case_dossier(selection: str) -> Tuple[str, str, object]:
                 <div class="cell-value">{row['document_title']}</div>
             </div>
             <div class="tactical-cell">
-                <div class="cell-index">04 // ERA &amp; GEODETIC COORDS</div>
-                <div class="cell-value cell-phosphor">{row['historical_era']} // ({row['latitude']:.4f}, {row['longitude']:.4f})</div>
+                <div class="cell-index">04 // THEATER, ERA &amp; GEODETIC COORDS</div>
+                <div class="cell-value cell-phosphor">{theater_str} // {row['historical_era']} ({row['latitude']:.4f}, {row['longitude']:.4f})</div>
             </div>
         </div>
     </div>

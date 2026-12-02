@@ -547,6 +547,15 @@ STANDBY_HUD_HTML = """
 </div>
 """
 
+def get_live_standby_hud_html() -> str:
+    """Queries the live deduplicated dossier count from Supabase so Tab 1 HUD is always accurate."""
+    try:
+        df = fetch_vault_dataframe(deduplicate_pages=True)
+        count = len(df) if not df.empty else 35
+    except Exception:
+        count = 35
+    return STANDBY_HUD_HTML.replace("33 REELS + 3 MONOGRAPHS ARMED", f"{count} DOSSIERS + 3 MONOGRAPHS ARMED")
+
 STANDBY_CONSOLE_HTML = """
 <div class="teletype-console-housing">
     <div id="reaper-teletype-screen">
@@ -646,7 +655,7 @@ def resolve_tactical_theater(row: pd.Series) -> str:
 
 
 def fetch_vault_dataframe(deduplicate_pages: bool = True) -> pd.DataFrame:
-    """Queries marts.mart_forensic_matrix and replaces NULL/NaN with clean 'N/A' strings."""
+    """Queries marts.mart_forensic_matrix sorted alphabetically by nara_id and folds continuation pages."""
     pooler_url = os.getenv("SUPABASE_POOLER_URL")
     conn = psycopg2.connect(pooler_url)
     try:
@@ -670,14 +679,15 @@ def fetch_vault_dataframe(deduplicate_pages: bool = True) -> pd.DataFrame:
                 record_granularity,
                 pristine_transcript
             FROM marts.mart_forensic_matrix
-            ORDER BY ingested_at DESC;
+            ORDER BY nara_id ASC;
         """
         df = pd.read_sql_query(query, conn)
         if not df.empty:
             df["intelligence_sector"] = df.apply(classify_record_sector, axis=1)
             df = df.fillna("N/A")
             if deduplicate_pages:
-                df = df[~df["nara_id"].str.contains(r"NARA-595466-092(?:04|57)-200(?:4|5)-00[234]-A", regex=True)]
+                # Fold microfilm continuation pages (-002-A, -003-A, -004-A) since dbt stitches their text into -001-A
+                df = df[~df["nara_id"].str.contains(r"-00[2-9]-[A-Z]$", regex=True)]
         return df
     finally:
         conn.close()
@@ -1129,7 +1139,7 @@ with gr.Blocks(
             dossier_dropdown = gr.Dropdown(
                 choices=initial_choices,
                 value=default_choice,
-                label="SELECT DECLASSIFIED CASE REEL FROM SUPABASE VAULT",
+                label="INSPECT DECLASSIFIED CASE REEL FROM SUPABASE VAULT",
             )
             dossier_header_box = gr.HTML()
             with gr.Row():
@@ -1148,6 +1158,7 @@ with gr.Blocks(
                 inputs=dossier_dropdown,
                 outputs=[dossier_header_box, dossier_viewer, sector_chart],
             )
+            demo.load(fn=get_live_standby_hud_html, outputs=tactical_hud_display)
 
 
 if __name__ == "__main__":

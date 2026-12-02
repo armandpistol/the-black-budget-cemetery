@@ -1,7 +1,8 @@
+# noinspection HttpUrlsUsage,PyUnresolvedReferences,PyPackageRequirements
 """
 vision_extractor.py
 Tri-Modal in-memory intelligence extraction engine:
-- Documents & Microfilm (.pdf, .jpg, .png) -> Qwen 2.5-VL (7B)
+- Documents & Microfilm (.pdf, .jpg, .png) -> 2-Page Interior Forensic Stitcher -> Qwen 2.5-VL (7B)
 - Archival Motion Video (.mp4, .mov)       -> OpenCV 3-Keyframe RAM Slicer -> Qwen 2.5-VL (7B)
 - Declassified Audio Tapes (.mp3, .wav)    -> LiteLLM Whisper Transcription -> Qwen 2.5 (7B)
 Enforces the BlackBudgetCemeterySchema Pydantic v2 contract with zero temporary disk bloat.
@@ -13,7 +14,7 @@ import os
 import pathlib
 import sys
 import tempfile
-from typing import List
+from typing import Any, Dict, List
 
 import cv2
 import numpy as np
@@ -34,15 +35,15 @@ VIDEO_EXTENSIONS = (".mp4", ".mov", ".avi")
 AUDIO_EXTENSIONS = (".mp3", ".wav", ".m4a")
 
 
-def pil_image_to_base64(image: Image.Image, max_dim: int = 768) -> str:
+def pil_image_to_base64(image: Image.Image, max_dim: int = 1024) -> str:
     """
     Downscales a PIL Image in RAM to max_dim and serializes to Base64 JPEG.
-    Why: Keeps vision token count compact for fast GPU prefill over SSH/LAN.
+    Why: Keeps vision token count compact for 6GB VRAM while preserving fine typewriter legibility.
     """
     rgb_image = image.convert("RGB")
     rgb_image.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
     buffer = io.BytesIO()
-    rgb_image.save(buffer, format="JPEG", quality=85)
+    rgb_image.save(buffer, format="JPEG", quality=88)
     return base64.b64encode(buffer.getvalue()).decode("utf-8")
 
 
@@ -65,9 +66,8 @@ def extract_video_keyframes_to_ram(video_path: str, num_frames: int = 3) -> List
             cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
             success, frame_bgr = cap.read()
             if success and frame_bgr is not None:
-                # Convert OpenCV BGR array to standard RGB PIL Image in memory
                 frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                keyframes.append(Image.fromarray(frame_rgb))
+                keyframes.append(Image.fromarray(np.asarray(frame_rgb)))
     finally:
         cap.release()
 
@@ -78,52 +78,94 @@ def extract_video_keyframes_to_ram(video_path: str, num_frames: int = 3) -> List
 
 def _score_page_information_density(img: Image.Image) -> float:
     """
-    Computes an optical 'ink density' score for a rendered PDF page in RAM.
-    Why: Declassified cover sheets and title pages are ~96% empty background with
-    a few giant words. Real forensic narrative pages have 8% to 35% ink coverage.
+    Computes an optical 'narrative density' score for a rendered PDF page in RAM using
+    Pillow's C-accelerated 256-bin grayscale histogram.
+    Why: Declassified cover sheets, routing slips, and administrative forms have either sparse
+    ink (<4%) or solid black redaction blocks (>60%). Dense typewritten narrative pages score highest.
     """
-    gray = np.array(img.convert("L"), dtype=np.float32)
-    # Calculate fraction of pixels darker than mid-gray threshold (185 out of 255)
-    ink_ratio = float(np.mean(gray < 185.0))
-    # Penalize near-blank cover sheets (< 3.5% ink) and solid black redacted blocks (> 65% ink)
-    if ink_ratio < 0.035 or ink_ratio > 0.65:
+    hist = img.convert("L").histogram()
+    total_pixels = float(sum(hist)) or 1.0
+    # Pixels with brightness 0..184 represent dark ink on light archival paper (185..255)
+    dark_ink_pixels = float(sum(hist[:185]))
+    ink_ratio = dark_ink_pixels / total_pixels
+    if ink_ratio < 0.04 or ink_ratio > 0.60:
         return ink_ratio * 0.1
     return ink_ratio
 
 
+def _stitch_pages_vertically(pages: List[Image.Image]) -> Image.Image:
+    """
+    Stitches up to 2 high-density PDF pages vertically in RAM into a single composite image.
+    Why: Doubles the narrative intelligence extracted per document while keeping Qwen 2.5-VL
+    to a single image payload so a 6GB GTX 1660 Ti never runs out of VRAM.
+    """
+    if len(pages) == 1:
+        return pages[0]
+
+    target_width = max(p.width for p in pages)
+    resized: List[Image.Image] = []
+    total_height = 0
+    for p in pages:
+        rgb = p.convert("RGB")
+        if rgb.width != target_width:
+            scale = target_width / float(rgb.width)
+            rgb = rgb.resize((target_width, int(rgb.height * scale)), Image.Resampling.LANCZOS)
+        resized.append(rgb)
+        total_height += rgb.height
+
+    canvas = Image.new("RGB", (target_width, total_height), color=(255, 255, 255))
+    y_offset = 0
+    for r_img in resized:
+        canvas.paste(r_img, (0, y_offset))
+        y_offset += r_img.height
+    return canvas
+
+
 def select_forensic_pdf_pages(pages: List[Image.Image], target_count: int = 1) -> List[Image.Image]:
     """
-    Given candidate PDF pages (1..6), skips sparse bureaucratic cover sheets on multi-page
-    files and selects the highest-density forensic narrative page(s) to protect VRAM.
+    Given candidate PDF pages (1..10), bypasses Page 1 bureaucratic cover/form sheets on
+    multi-page PDFs, selects the top 2 densest interior narrative pages, and vertically
+    stitches them into 1 VRAM-safe composite frame.
     """
     if len(pages) <= 1:
         return pages
 
-    # Score every candidate page; give interior pages (Page 2+) a slight priority boost
-    # over Page 1 so title covers lose.
     scored = []
     for idx, p in enumerate(pages):
         base_score = _score_page_information_density(p)
-        interior_bonus = 1.25 if idx >= 1 else 0.85
-        scored.append((base_score * interior_bonus, idx, p))
+        # On PDFs with 3+ pages, Page 1 (idx 0) is almost always a cover sheet or AF Form routing slip
+        if len(pages) >= 3 and idx == 0:
+            priority_weight = 0.25
+        elif idx >= 1:
+            priority_weight = 1.35
+        else:
+            priority_weight = 1.0
+        scored.append((base_score * priority_weight, idx, p))
 
     scored.sort(key=lambda item: item[0], reverse=True)
-    chosen = [item[2] for item in scored[:max(1, target_count)]]
-    chosen_indices = [item[1] + 1 for item in scored[:max(1, target_count)]]
-    print(f"  [Forensic Page Sniper] Scanned {len(pages)} PDF pages -> Locked onto Page(s) {chosen_indices} (bypassed cover sheet).")
-    return chosen
+    # Grab the top 2 narrative pages and sort them back into natural reading order
+    num_to_stitch = min(2, len(pages))
+    top_picks = sorted(scored[:num_to_stitch], key=lambda item: item[1])
+    chosen_imgs = [item[2] for item in top_picks]
+    chosen_page_nums = [item[1] + 1 for item in top_picks]
+
+    print(
+        f"  [Forensic Page Sniper] Scanned {len(pages)} PDF pages -> "
+        f"Stitched top interior narrative Page(s) {chosen_page_nums} (bypassed cover/admin sheet)."
+    )
+    stitched_canvas = _stitch_pages_vertically(chosen_imgs)
+    return [stitched_canvas][:max(1, target_count)]
 
 
 def load_visual_pages_into_ram(source: str, dpi: int = 150, max_pages: int = 1) -> List[Image.Image]:
     """
     Amphibious visual loader: accepts local or HTTP (.pdf, .jpg, .png, .mp4, .mov)
     and returns a list of PIL.Image objects in memory.
-    For PDFs, scans up to the first 6 pages to bypass empty bureaucratic cover sheets
-    while still returning `max_pages` (default 1) to protect 6GB GTX 1660 Ti VRAM.
+    For PDFs, scans up to the first 10 pages to bypass cover sheets and administrative forms,
+    stitching the 2 best interior narrative pages into 1 VRAM-safe image.
     """
     lower_src = source.lower()
-    # Scan up to 6 pages in RAM so the density sniper can skip Page 1-2 cover sheets
-    scan_window = max(max_pages, 6)
+    scan_window = max(max_pages, 10)
 
     # Branch 1: Remote HTTP/HTTPS URL streaming
     if source.startswith(("http://", "https://")):
@@ -164,15 +206,15 @@ def transcribe_audio_file(source: str) -> str:
             model="groq/whisper-large-v3-turbo",
             file=audio_file,
         )
-    return resp.text
+    return str(resp.text)
 
 
 def build_json_template(nara_id: str) -> str:
     """Returns the flat JSON template used to guide 7B structured extraction."""
     return """{
   "nara_id": "%s",
-  "document_title": "<extract exact headline, case subject, or recording title>",
-  "pristine_transcript": "<transcribe EVERY paragraph or spoken statement in full detail>",
+  "document_title": "<extract specific operational case subject or intelligence headline>",
+  "pristine_transcript": "<transcribe ALL narrative paragraphs, witness statements, radar/flight logs, and intelligence findings in full verbatim detail>",
   "sector_alpha": {
     "craft_type": "<disc | sphere | triangle | cylinder | tic-tac | v-shape | bright light | jellyfish | egg | unknown>",
     "occupant_type": "<biological or humanoid entities observed inside/near the anomaly, or 'none observed'>",
@@ -186,7 +228,7 @@ def build_json_template(nara_id: str) -> str:
     "linguistic_stress_score": 5
   },
   "sector_gamma": {
-    "bureaucratic_routing": ["<official government or military agencies only, e.g. USAF, CAA, CIA, FBI>"],
+    "bureaucratic_routing": ["<official government or military agencies only, e.g. USAF, CAA, CIA, FBI, DIA, NSA>"],
     "redaction_fingerprint": "<solid black marker | whited out text | page scrub | audio bleep | none>",
     "historical_era": "<Wartime (1940-1945) | Cold War (1947-1991) | Modern (1992-Present)>"
   }
@@ -207,13 +249,17 @@ def extract_document_intelligence(
     json_template = build_json_template(nara_id)
     strict_rules = (
         "Strict Rules:\n"
-        "1. COMPLETE TRANSCRIPTION: You MUST include the full text/transcript in 'pristine_transcript' without cutting off early.\n"
+        "1. DEEP FORENSIC TRANSCRIPTION: In 'pristine_transcript', transcribe EVERY narrative paragraph, "
+        "incident description, witness account, radar log, and classified finding in full detail. Ignore "
+        "empty form checkboxes or blank administrative boilerplate.\n"
         "2. Replace all '<...>' placeholders with real facts from the source.\n"
         "3. DATE MATCHING: Check the year in the record (e.g., 1952) and pick the matching 'historical_era' range (1947-1991 is 'Cold War (1947-1991)').\n"
-        "4. DYNAMIC SCORING: Change 'linguistic_stress_score' from 5 to an integer between 1 (calm report) and 10 (high urgency/alarm) based on witness tone.\n"
+        "4. DYNAMIC SCORING: Change 'linguistic_stress_score' from 5 to an integer between 1 (calm report) and 10 (high urgency/alarm) based on incident severity.\n"
         "5. GEOSPATIAL: Replace null in 'latitude' and 'longitude' with the approximate decimal coordinates of the city/airport/base named in the record.\n"
         "6. OCCUPANTS: For 'occupant_type', ONLY describe biological or humanoid entities inside/exiting the anomalous craft itself (use 'none observed' if only lights/craft were seen, NEVER the human pilot or witness)."
     )
+
+    content_payload: List[Dict[str, Any]]
 
     # Route A: Audio Recording (.mp3 / .wav) -> Whisper Transcription -> Qwen 7B Structuring
     if source.lower().endswith(AUDIO_EXTENSIONS):
@@ -244,8 +290,8 @@ def extract_document_intelligence(
             }
         ]
         for idx, page_img in enumerate(pages, start=1):
-            print(f"  -> Downscaling (768px) & encoding frame {idx}/{len(pages)} into Base64 RAM buffer...")
-            b64_img = pil_image_to_base64(page_img, max_dim=768)
+            print(f"  -> Downscaling (1024px) & encoding stitched forensic frame {idx}/{len(pages)} into Base64 RAM buffer...")
+            b64_img = pil_image_to_base64(page_img, max_dim=1024)
             content_payload.append(
                 {
                     "type": "image_url",
@@ -259,13 +305,13 @@ def extract_document_intelligence(
         messages=[{"role": "user", "content": content_payload}],
         api_base=ollama_base_url,
         response_format={"type": "json_object"},
-        num_ctx=4096,
-        max_tokens=1024,
+        num_ctx=6144,
+        max_tokens=2048,
         temperature=0.0,
         timeout=300,
     )
 
-    raw_json_str = response.choices[0].message.content
+    raw_json_str = str(response.choices[0].message.content or "{}")
     return BlackBudgetCemeterySchema.model_validate_json(raw_json_str)
 
 

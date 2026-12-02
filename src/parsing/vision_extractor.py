@@ -35,7 +35,7 @@ VIDEO_EXTENSIONS = (".mp4", ".mov", ".avi")
 AUDIO_EXTENSIONS = (".mp3", ".wav", ".m4a")
 
 
-def pil_image_to_base64(image: Image.Image, max_dim: int = 1024) -> str:
+def pil_image_to_base64(image: Image.Image, max_dim: int = 800) -> str:
     """
     Downscales a PIL Image in RAM to max_dim and serializes to Base64 JPEG.
     Why: Keeps vision token count compact for 6GB VRAM while preserving fine typewriter legibility.
@@ -251,7 +251,7 @@ def extract_document_intelligence(
         "Strict Rules:\n"
         "1. DEEP FORENSIC TRANSCRIPTION: In 'pristine_transcript', transcribe EVERY narrative paragraph, "
         "incident description, witness account, radar log, and classified finding in full detail. Ignore "
-        "empty form checkboxes or blank administrative boilerplate.\n"
+        "empty form checkboxes or blank administrative boilerplate (keep pristine_transcript between 1400 and 2200 characters so the JSON object closes cleanly).\n"
         "2. Replace all '<...>' placeholders with real facts from the source.\n"
         "3. DATE MATCHING: Check the year in the record (e.g., 1952) and pick the matching 'historical_era' range (1947-1991 is 'Cold War (1947-1991)').\n"
         "4. DYNAMIC SCORING: Change 'linguistic_stress_score' from 5 to an integer between 1 (calm report) and 10 (high urgency/alarm) based on incident severity.\n"
@@ -291,7 +291,7 @@ def extract_document_intelligence(
         ]
         for idx, page_img in enumerate(pages, start=1):
             print(f"  -> Downscaling (1024px) & encoding stitched forensic frame {idx}/{len(pages)} into Base64 RAM buffer...")
-            b64_img = pil_image_to_base64(page_img, max_dim=1024)
+            b64_img = pil_image_to_base64(page_img, max_dim=800)
             content_payload.append(
                 {
                     "type": "image_url",
@@ -305,8 +305,8 @@ def extract_document_intelligence(
         messages=[{"role": "user", "content": content_payload}],
         api_base=ollama_base_url,
         response_format={"type": "json_object"},
-        num_ctx=6144,
-        max_tokens=2048,
+        num_ctx=4096,
+        max_tokens=1536,
         temperature=0.0,
         timeout=300,
     )

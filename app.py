@@ -305,6 +305,8 @@ textarea:focus {
 }
 .agent-header-bar {
     display: flex !important;
+    flex-wrap: wrap !important;
+    gap: 8px !important;
     justify-content: space-between !important;
     align-items: center !important;
     padding-bottom: 8px !important;
@@ -1038,11 +1040,23 @@ def run_reaper_interrogation(query: str, sector_mode_label: str) -> Tuple[str, s
     return state_out["reaper_header"], teletype_stage_html, matched_df
 
 
+# Gradio 6.0 moved css/head/js from the Blocks constructor to launch(); passing them to Blocks
+# still works but emits a UserWarning on every boot (visible in HF Spaces logs). Older Gradio
+# only accepts them on Blocks, so pick the home for the styling kwargs by major version.
+_GRADIO_MAJOR = int(str(gr.__version__).split(".")[0])
+_BLOCKS_STYLE_KWARGS = (
+    {}
+    if _GRADIO_MAJOR >= 6
+    else {
+        "css": TECH_NOIR_CSS,
+        "head": TELETYPE_ENGINE_HEAD,
+        "js": "() => { document.body.classList.add('dark'); document.documentElement.classList.add('dark'); }",
+    }
+)
+
 with gr.Blocks(
-    css=TECH_NOIR_CSS,
-    head=TELETYPE_ENGINE_HEAD,
-    js="() => { document.body.classList.add('dark'); document.documentElement.classList.add('dark'); }",
     title="THE BLACK-BUDGET CEMETERY // R.E.A.P.E.R. [MOD-0]",
+    **_BLOCKS_STYLE_KWARGS,
 ) as demo:
     gr.HTML(
         """

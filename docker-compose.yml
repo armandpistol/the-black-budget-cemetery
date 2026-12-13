@@ -1,4 +1,5 @@
 x-airflow-common: &airflow-common
+  restart: unless-stopped
   build: .
   env_file:
     - .env
@@ -10,8 +11,9 @@ x-airflow-common: &airflow-common
     AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
     AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth'
     PYTHONPATH: /opt/airflow
-    # Routes container AI calls out to the host Mac's port 11435 SSH tunnel -> Legion 5 GPU
-    OLLAMA_BASE_URL: http://host.docker.internal:11435
+    # Routes container AI calls to the local Ollama service on the same Docker network,
+    # which runs on the Legion 5 host GPU (GTX 1660 Ti, 6GB VRAM ceiling)
+    OLLAMA_BASE_URL: http://ollama:11434
   extra_hosts:
     - "host.docker.internal:host-gateway"
   volumes:
@@ -30,6 +32,7 @@ x-airflow-common: &airflow-common
 services:
   postgres:
     image: postgres:13
+    restart: unless-stopped
     environment:
       POSTGRES_USER: airflow
       POSTGRES_PASSWORD: airflow

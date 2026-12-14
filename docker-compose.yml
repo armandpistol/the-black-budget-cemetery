@@ -61,7 +61,9 @@ services:
 
   airflow-init:
     <<: *airflow-common
-    command: bash -c "airflow db upgrade && airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@example.com"
+    # One-shot bootstrap: never restart-loop when the admin user already exists
+    restart: "no"
+    command: bash -c "airflow db upgrade && (airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@example.com || true)"
 
 volumes:
   postgres_db_volume:

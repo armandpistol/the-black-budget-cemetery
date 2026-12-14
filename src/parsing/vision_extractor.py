@@ -12,6 +12,7 @@ import base64
 import io
 import os
 import pathlib
+import re
 import sys
 import tempfile
 from typing import Any, Dict, List
@@ -22,6 +23,7 @@ import requests
 from litellm import completion, transcription
 from pdf2image import convert_from_bytes, convert_from_path
 from PIL import Image
+from pydantic import ValidationError
 
 # Anchor project root into sys.path so 'from src.models...' resolves in both CLI and Airflow
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -209,6 +211,59 @@ def transcribe_audio_file(source: str) -> str:
     return str(resp.text)
 
 
+# Hard ceiling on how much Whisper transcript we feed the 7B structurer.
+# Why: a 15-minute tape transcribes to ~10k chars, which alone eats most of a 6GB-VRAM
+# context window and leaves the model no room to close the JSON object.
+MAX_TRANSCRIPT_PROMPT_CHARS = 6000
+
+
+def condense_transcript(text: str, max_chars: int = MAX_TRANSCRIPT_PROMPT_CHARS) -> str:
+    """Head+tail trim of an over-long transcript, with an explicit elision marker."""
+    text = " ".join(text.split())
+    if len(text) <= max_chars:
+        return text
+    head_chars = int(max_chars * 0.75)
+    tail_chars = max_chars - head_chars
+    elided = len(text) - max_chars
+    return f"{text[:head_chars]} [... {elided} chars elided for context budget ...] {text[-tail_chars:]}"
+
+
+def _strip_code_fences(raw: str) -> str:
+    wrapped = raw.strip()
+    match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", wrapped, re.S)
+    return match.group(1) if match else wrapped
+
+
+def _repair_json(raw: str) -> str:
+    """Best-effort structural repair of truncated JSON (unclosed quote/braces)."""
+    try:
+        from json_repair import repair_json
+    except ImportError:
+        return raw
+    try:
+        repaired = repair_json(raw, return_objects=False)
+        return repaired if isinstance(repaired, str) and repaired else raw
+    except Exception:
+        return raw
+
+
+def _parse_contract(raw_json_str: str, nara_id: str) -> "BlackBudgetCemeterySchema | None":
+    """Validate raw model output, falling back to a repaired copy. Returns None if both fail."""
+    candidate = _strip_code_fences(str(raw_json_str or ""))
+    attempts = (("raw", candidate), ("repaired", _repair_json(candidate)))
+    for label, payload in attempts:
+        try:
+            record = BlackBudgetCemeterySchema.model_validate_json(payload)
+        except ValidationError as exc:
+            first_error = exc.errors()[0].get("msg", "validation error") if exc.errors() else "validation error"
+            print(f"[~] {label} JSON rejected for {nara_id}: {first_error}")
+            continue
+        if label != "raw":
+            print(f"[~] Recovered {nara_id} from repaired JSON.")
+        return record
+    return None
+
+
 def build_json_template(nara_id: str) -> str:
     """Returns the flat JSON template used to guide 7B structured extraction."""
     return """{
@@ -251,7 +306,8 @@ def extract_document_intelligence(
         "Strict Rules:\n"
         "1. DEEP FORENSIC TRANSCRIPTION: In 'pristine_transcript', transcribe EVERY narrative paragraph, "
         "incident description, witness account, radar log, and classified finding in full detail. Ignore "
-        "empty form checkboxes or blank administrative boilerplate (keep pristine_transcript between 1400 and 2200 characters so the JSON object closes cleanly).\n"
+        "empty form checkboxes or blank administrative boilerplate (keep pristine_transcript between 900 and 1800 characters so the JSON object closes cleanly). "
+        "Escape newlines as \\n and never leave a string or brace unclosed.\n"
         "2. Replace all '<...>' placeholders with real facts from the source.\n"
         "3. DATE MATCHING: Check the year in the record (e.g., 1952) and pick the matching 'historical_era' range (1947-1991 is 'Cold War (1947-1991)').\n"
         "4. DYNAMIC SCORING: Change 'linguistic_stress_score' from 5 to an integer between 1 (calm report) and 10 (high urgency/alarm) based on incident severity.\n"
@@ -263,7 +319,7 @@ def extract_document_intelligence(
 
     # Route A: Audio Recording (.mp3 / .wav) -> Whisper Transcription -> Qwen 7B Structuring
     if source.lower().endswith(AUDIO_EXTENSIONS):
-        audio_transcript = transcribe_audio_file(source)
+        audio_transcript = condense_transcript(transcribe_audio_file(source))
         content_payload = [
             {
                 "type": "text",
@@ -305,14 +361,50 @@ def extract_document_intelligence(
         messages=[{"role": "user", "content": content_payload}],
         api_base=ollama_base_url,
         response_format={"type": "json_object"},
-        num_ctx=4096,
-        max_tokens=1536,
+        num_ctx=6144,
+        max_tokens=2600,
         temperature=0.0,
-        timeout=300,
+        timeout=600,
     )
 
     raw_json_str = str(response.choices[0].message.content or "{}")
-    return BlackBudgetCemeterySchema.model_validate_json(raw_json_str)
+    record = _parse_contract(raw_json_str, nara_id)
+    if record is not None:
+        return record
+
+    # Repair pass: re-ask once, with the same evidence but an explicit "close the object" contract.
+    print(f"[~] First pass produced unusable JSON for {nara_id}; issuing compact repair prompt...")
+    repair_payload: List[Dict[str, Any]] = list(content_payload) + [
+        {
+            "type": "text",
+            "text": (
+                "Your previous answer was truncated before the JSON closed, so it was rejected.\n"
+                "Re-emit the SAME record as ONE compact, fully closed JSON object matching the template above.\n"
+                "Hard limits: 'pristine_transcript' must be a single 600-900 character string with \\n escapes, "
+                "no markdown fences, no commentary before or after the object, and every quote and brace closed."
+            ),
+        }
+    ]
+    repair_response = completion(
+        model="ollama_chat/qwen2.5vl:7b",
+        messages=[{"role": "user", "content": repair_payload}],
+        api_base=ollama_base_url,
+        response_format={"type": "json_object"},
+        num_ctx=6144,
+        max_tokens=2200,
+        temperature=0.0,
+        timeout=600,
+    )
+
+    repaired_str = str(repair_response.choices[0].message.content or "{}")
+    record = _parse_contract(repaired_str, f"{nara_id} (repair pass)")
+    if record is not None:
+        return record
+
+    raise ValueError(
+        f"Structured extraction for {nara_id} failed after repair pass "
+        f"(last output {len(repaired_str)} chars, unclosed/truncated JSON)."
+    )
 
 
 if __name__ == "__main__":

@@ -273,6 +273,7 @@ def run_incremental_batch(raw_root: Optional[pathlib.Path] = None) -> int:
     candidate_files = interleave_files_by_agency(raw_candidates)
 
     newly_ingested = 0
+    failed_targets: List[str] = []
     for file_path in candidate_files:
         archive_folder = file_path.parent.name.upper().replace("_", "-")
         clean_stem = file_path.stem.replace("_", "-").upper()
@@ -286,14 +287,23 @@ def run_incremental_batch(raw_root: Optional[pathlib.Path] = None) -> int:
             continue
 
         print(f"\n=== [NEW TARGET // {archive_folder}] Ingesting {file_path.name} -> {clean_id} ===")
-        ingest_single_document(
-            source_path=str(file_path),
-            nara_id=clean_id,
-            source_archive=archive_folder,
-        )
+        # Per-document isolation: one poisoned record must never abort the weekly batch
+        # (or strand dbt downstream). Failures are already logged to raw.ingestion_manifest.
+        try:
+            ingest_single_document(
+                source_path=str(file_path),
+                nara_id=clean_id,
+                source_archive=archive_folder,
+            )
+        except Exception as exc:
+            failed_targets.append(clean_id)
+            print(f"[!] SKIPPING {clean_id} after failure ({type(exc).__name__}); continuing batch: {exc}")
+            continue
         newly_ingested += 1
 
     print(f"\n[+] Incremental batch finished. Newly ingested records: {newly_ingested}")
+    if failed_targets:
+        print(f"[!] {len(failed_targets)} target(s) marked FAILED in raw.ingestion_manifest: {', '.join(failed_targets)}")
     return newly_ingested
 
 

@@ -1,21 +1,40 @@
-# noinspection SqlNoDataSourceInspection,SqlResolve
 """
-reference_rag_loader.py
-LlamaIndex Sentence-Window & Hierarchical RAG Chunker for the Private Deep-Reference Vault.
-Uses llama_index.core (Document, SentenceWindowNodeParser, SentenceSplitter) to index focal passages
-into 768-dim vectors while preserving expanded surrounding context windows in Supabase metadata JSONB.
+reference_rag_loader.py — ingest for the private deep-reference vault.
+
+Parses PDFs and seed passages, chunks them with page anchors, embeds with Nomic
+v1.5 and upserts into raw.reference_knowledge_chunks.
+
+Contract:
+  * Documents embed as "search_document: …". Retrieval MUST prepend
+    NOMIC_QUERY_PREFIX ("search_query: ") — unprefixed Nomic queries still return
+    results, so this failure is silent, not loud.
+  * Every file needs a manifest.json entry (author, year, rights_status). Files
+    without one are skipped and reported, never stamped with a year of 0.
+  * Rows carry source_sha256 and page_start/page_end, so a hit is citable as
+    "p. 143" and a changed file is detectable.
+  * Upserts use ON CONFLICT (source_title, chunk_index); that unique index is
+    created by sql/2026-12-15_reference_vault_hardening.sql.
+
+Rights values: public_domain | gov_foia | copyrighted_personal_use | own_summary
+
+Usage:
+    python -m src.ingestion.reference_rag_loader --dry-run         # parse only, no DB
+    python -m src.ingestion.reference_rag_loader --build-manifest  # scaffold manifest.json
+    python -m src.ingestion.reference_rag_loader                   # index into Supabase
 """
 
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
 import os
 import pathlib
+import re
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
-from dotenv import load_dotenv
 import litellm
-from litellm import embedding
-from llama_index.core.node_parser import SentenceSplitter, SentenceWindowNodeParser
-from llama_index.core.schema import Document
 import pdfplumber
 import psycopg2
 from psycopg2.extras import Json
@@ -26,8 +45,39 @@ PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from dotenv import load_dotenv  # noqa: E402
+
 load_dotenv(PROJECT_ROOT / ".env")
 
+# --- sentence splitting -------------------------------------------------------
+# LlamaIndex's SentenceSplitter reaches for NLTK's punkt/stopwords corpora, which are
+# absent in the Airflow image and refused under a hardened NLTK when the bundled cache
+# dir is group-writable. A regex splitter keeps chunking dependency-free and
+# deterministic; chunk boundaries are okay to be slightly coarser than punkt's.
+_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+(?=[\"'(\[]?[A-Z0-9])")
+
+
+def split_sentences(text: str) -> List[str]:
+    parts = [p.strip() for p in _SENTENCE_RE.split(text)]
+    parts = [p for p in parts if p]
+    return parts or [text]
+
+
+# --- Nomic embedding contract -------------------------------------------------
+# Nomic v1.5 is asymmetric: documents and queries need different prefixes, or recall
+# degrades with no error raised anywhere.
+NOMIC_DOC_PREFIX = "search_document: "
+NOMIC_QUERY_PREFIX = "search_query: "
+EMBED_MODEL = "ollama/nomic-embed-text"
+EMBED_DIM = 768
+
+VAULT_ROOT = PROJECT_ROOT / "data" / "raw" / "private_library"
+MANIFEST_PATH = VAULT_ROOT / "manifest.json"
+
+ALLOWED_RIGHTS = {"public_domain", "gov_foia", "copyrighted_personal_use", "own_summary"}
+
+# The seeded passages are the user's own abstracts of public-domain documents, so they
+# are marked own_summary rather than pretending to be source text.
 FOUNDATIONAL_MONOGRAPHS: List[Dict[str, Any]] = [
     {
         "source_title": "The Report on Unidentified Flying Objects (USAF Project Blue Book Monograph)",
@@ -35,6 +85,7 @@ FOUNDATIONAL_MONOGRAPHS: List[Dict[str, Any]] = [
         "publication_year": 1956,
         "document_category": "TECHNICAL_MONOGRAPH",
         "sector_domain": "ALPHA",
+        "rights_status": "own_summary",
         "text": (
             "During the July 1952 Washington D.C. National Airport and Andrews Air Force Base radar-visual "
             "sightings, CAA Senior Controller Harry G. Barnes and his radar crew tracked seven unidentified "
@@ -51,6 +102,7 @@ FOUNDATIONAL_MONOGRAPHS: List[Dict[str, Any]] = [
         "publication_year": 1976,
         "document_category": "PEER_REVIEWED_PAPER",
         "sector_domain": "BETA",
+        "rights_status": "own_summary",
         "text": (
             "Peer-reviewed laboratory investigations conducted at Stanford Research Institute (SRI) under DIA/CIA "
             "sponsorship (Projects Scanate, Grill Flame, and Stargate) evaluated coordinate remote viewing (CRV) "
@@ -66,6 +118,7 @@ FOUNDATIONAL_MONOGRAPHS: List[Dict[str, Any]] = [
         "publication_year": 1977,
         "document_category": "TECHNICAL_MONOGRAPH",
         "sector_domain": "GAMMA",
+        "rights_status": "own_summary",
         "text": (
             "In January 1973, CIA Director Richard Helms and Technical Services Division (TSD) chief Sidney Gottlieb "
             "ordered the systematic destruction of primary Project MKULTRA, Artichoke, and Bluebird operational files. "
@@ -79,240 +132,385 @@ FOUNDATIONAL_MONOGRAPHS: List[Dict[str, Any]] = [
 ]
 
 
-def get_supabase_connection():
-    """Opens a PostgreSQL connection to Supabase via Transaction Pooler (Port 6543)."""
-    pooler_url = os.getenv("SUPABASE_POOLER_URL")
-    if not pooler_url:
-        raise ValueError("Missing SUPABASE_POOLER_URL in .env file.")
-    return psycopg2.connect(pooler_url)
+# --- hashing / manifest -------------------------------------------------------
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def generate_chunk_embedding(text: str) -> List[float]:
-    """Generates a 768-dimension semantic vector via nomic-embed-text (tries .env URL then localhost:11434)."""
-    primary_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11435")
-    for url in [primary_url, "http://localhost:11434"]:
-        try:
-            # noinspection PyUnresolvedReferences
-            resp = embedding(
-                model="ollama/nomic-embed-text",
-                input=[text],
-                api_base=url,
-                timeout=10,
-            )
-            return resp.data[0]["embedding"]
-        except Exception:
-            continue
-    raise RuntimeError("Ollama nomic-embed-text endpoint unreachable on both configured port and 11434.")
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
 
 
-def parse_with_llamaindex_sentence_window(
-    raw_text: str,
-    doc_metadata: Dict[str, Any],
-) -> List[Dict[str, Any]]:
-    """
-    LlamaIndex Path 1 (Sentence-Window & Semantic Node Parser):
-    Converts raw book/paper text into a LlamaIndex Document, parses it into sentence-window nodes
-    (or semantic 300-token chunks with window context for long books), and returns structured dicts
-    containing both the focal text (for sharp embedding) and the expanded surrounding 'window' metadata!
-    """
-    llama_doc = Document(text=raw_text, metadata=doc_metadata)
-
-    # For concise monographs/abstracts, use SentenceWindowNodeParser(window_size=2)
-    # For full-length books/papers, group into 280-token sentence-aligned nodes with 45-token overlap
-    if len(raw_text.split()) <= 450:
-        window_parser = SentenceWindowNodeParser.from_defaults(
-            window_size=3,
-            window_metadata_key="window",
-            original_text_metadata_key="original_text",
+def load_manifest() -> Dict[str, Dict[str, Any]]:
+    if not MANIFEST_PATH.exists():
+        raise FileNotFoundError(
+            f"No manifest at {MANIFEST_PATH}. Run with --build-manifest, fill in author/year/"
+            "rights_status, then re-run."
         )
-        nodes = window_parser.get_nodes_from_documents([llama_doc])
-        # Consolidate into a unified monograph node carrying full sentence-window metadata
-        full_window = " ".join(n.get_content() for n in nodes)
+    data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    return {k: v for k, v in data.items() if not k.startswith("_")}
+
+
+def build_manifest() -> int:
+    """Scaffold manifest.json from disk. Never overwrites an existing manifest."""
+    if MANIFEST_PATH.exists():
+        print(f"[=] Manifest already exists: {MANIFEST_PATH} — not overwriting.")
+        return 0
+    entries: Dict[str, Any] = {
+        "_comment": "Fill author, year, rights_status. See manifest.example.json."
+    }
+    count = 0
+    for path in sorted(VAULT_ROOT.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in (".pdf", ".txt", ".md"):
+            continue
+        rel = path.relative_to(VAULT_ROOT).as_posix()
+        entries[rel] = {
+            "title": path.stem.replace("_", " ").replace("-", " ").title(),
+            "author": "",
+            "year": 0,
+            "rights_status": "unknown",
+            "document_category": "EBOOK_OR_PAPER",
+            "sector_domain": path.parent.name.upper()
+            if path.parent.name.upper() in ("ALPHA", "BETA", "GAMMA")
+            else "ALL",
+            "source_sha256": sha256_file(path),
+        }
+        count += 1
+    MANIFEST_PATH.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+    print(f"[+] Scaffolded {MANIFEST_PATH} with {count} entries (rights_status=unknown — fill it in).")
+    return count
+
+
+# --- extraction with page anchors --------------------------------------------
+
+def extract_pages(path: pathlib.Path) -> List[Tuple[int, str]]:
+    """Returns [(page_number, text)], 1-based physical page numbers."""
+    if path.suffix.lower() == ".pdf":
+        pages: List[Tuple[int, str]] = []
+        with pdfplumber.open(path) as pdf:
+            for i, page in enumerate(pdf.pages, start=1):
+                text = (page.extract_text() or "").strip()
+                if text:
+                    pages.append((i, text))
+        return pages
+    body = path.read_text(encoding="utf-8", errors="ignore").strip()
+    return [(1, body)] if body else []
+
+
+def flatten_with_bounds(pages: List[Tuple[int, str]]) -> Tuple[str, List[Tuple[int, int, int]]]:
+    """Joins pages with a blank line and records (start_offset, end_offset, page_no)."""
+    parts: List[str] = []
+    bounds: List[Tuple[int, int, int]] = []
+    cursor = 0
+    for page_no, text in pages:
+        if parts:
+            cursor += 2  # the "\n\n" separator
+        start = cursor
+        parts.append(text)
+        cursor += len(text)
+        bounds.append((start, cursor, page_no))
+    return "\n\n".join(parts), bounds
+
+
+def pages_for_span(
+    start: int, end: int, bounds: List[Tuple[int, int, int]]
+) -> Tuple[Optional[int], Optional[int]]:
+    touched = [page for (b_start, b_end, page) in bounds if b_start < end and b_end > start]
+    if not touched:
+        return None, None
+    return touched[0], touched[-1]
+
+
+# --- chunking ----------------------------------------------------------------
+# Chunking is done here rather than through LlamaIndex's SentenceSplitter, because that
+# path needs NLTK's punkt/stopwords corpora (missing in the Airflow image, and refused
+# by a hardened NLTK when the bundled cache is group-writable) and because it rebuilds
+# node text in a normalised form that cannot be mapped back to page offsets.
+
+def _sentence_spans(full_text: str) -> List[Tuple[int, int, str]]:
+    """[(start_offset, end_offset, sentence)] with monotonically increasing offsets."""
+    spans: List[Tuple[int, int, str]] = []
+    cursor = 0
+    for sentence in split_sentences(full_text):
+        pos = full_text.find(sentence, cursor)
+        if pos < 0:
+            pos = full_text.find(sentence)
+        if pos < 0:
+            continue
+        spans.append((pos, pos + len(sentence), sentence))
+        cursor = pos + len(sentence)
+    return spans
+
+
+def _group_sentences(
+    spans: List[Tuple[int, int, str]], target_words: int = 300, overlap_words: int = 50
+) -> List[Tuple[int, int]]:
+    """Greedy sentence grouping to ~target_words with ~overlap_words of carry-over."""
+    words = [len(s[2].split()) for s in spans]
+    groups: List[Tuple[int, int]] = []
+    n = len(spans)
+    i = 0
+    while i < n:
+        j, count = i, 0
+        while j < n and count < target_words:
+            count += words[j]
+            j += 1
+        groups.append((i, j))
+        if j >= n:
+            break
+        k, back = j, 0
+        while k - 1 > i and back < overlap_words:
+            back += words[k - 1]
+            k -= 1
+        i = max(k, i + 1)
+    return groups
+
+
+def chunk_document(pages: List[Tuple[int, str]], doc_meta: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Sentence-window chunks with page anchors: focal text, expanded window, page span."""
+    if not pages:
+        return []
+    full_text, bounds = flatten_with_bounds(pages)
+
+    if len(full_text.split()) <= 450:
+        first, last = pages[0][0], pages[-1][0]
         return [
             {
-                "focal_text": raw_text.strip(),
+                "focal_text": full_text.strip(),
+                "window": full_text.strip()[:1800],
+                "page_start": first,
+                "page_end": last,
                 "metadata": {
-                    **doc_metadata,
-                    "rag_engine": "llamaindex_sentence_window",
-                    "window": full_window,
-                    "original_text": nodes[0].get_content() if nodes else raw_text.strip(),
+                    **doc_meta,
+                    "rag_engine": "sentence_window_v2",
+                    "page_start": first,
+                    "page_end": last,
                 },
             }
         ]
 
-    splitter = SentenceSplitter(chunk_size=300, chunk_overlap=50)
-    nodes = splitter.get_nodes_from_documents([llama_doc])
-    parsed_chunks: List[Dict[str, Any]] = []
+    spans = _sentence_spans(full_text)
+    groups = _group_sentences(spans)
+    texts = [" ".join(s[2] for s in spans[a:b]).strip() for a, b in groups]
+    out: List[Dict[str, Any]] = []
 
-    for idx, node in enumerate(nodes):
-        focal = node.get_content().strip()
+    for idx, ((a, b), focal) in enumerate(zip(groups, texts)):
         if len(focal) < 40:
             continue
-        # Build an expanded +/- 1 node context window for LlamaIndex MetadataReplacementPostProcessor
-        prev_text = nodes[idx - 1].get_content().strip() if idx > 0 else ""
-        next_text = nodes[idx + 1].get_content().strip() if idx < len(nodes) - 1 else ""
-        expanded_window = " ".join(part for part in (prev_text, focal, next_text) if part)
-
-        parsed_chunks.append(
+        start = spans[a][0]
+        end = spans[b - 1][1]
+        page_start, page_end = pages_for_span(start, end, bounds)
+        window = " ".join(
+            t for t in (texts[idx - 1] if idx > 0 else "", focal, texts[idx + 1] if idx < len(texts) - 1 else "") if t
+        )
+        out.append(
             {
                 "focal_text": focal,
+                "window": window[:1800],
+                "page_start": page_start,
+                "page_end": page_end,
                 "metadata": {
-                    **doc_metadata,
-                    "rag_engine": "llamaindex_sentence_window",
+                    **doc_meta,
+                    "rag_engine": "sentence_window_v2",
                     "chunk_idx": idx,
-                    "total_nodes": len(nodes),
-                    "window": expanded_window[:1800],
-                    "original_text": focal,
+                    "total_nodes": len(groups),
+                    "page_start": page_start,
+                    "page_end": page_end,
                 },
             }
         )
-    return parsed_chunks
+    return out
 
 
-def extract_text_from_private_file(file_path: pathlib.Path) -> str:
-    """Extracts raw text from digital .pdf e-books/papers or .txt/.md files."""
-    if file_path.suffix.lower() == ".pdf":
-        pages_text = []
-        with pdfplumber.open(file_path) as pdf:
-            for page in pdf.pages:
-                page_str = page.extract_text() or ""
-                if page_str.strip():
-                    pages_text.append(page_str.strip())
-        return "\n\n".join(pages_text)
-    return file_path.read_text(encoding="utf-8", errors="ignore")
+# --- embeddings --------------------------------------------------------------
+
+def embed(text: str, *, is_query: bool = False) -> List[float]:
+    """Nomic requires asymmetric prefixes; retrieval must call with is_query=True."""
+    payload = (NOMIC_QUERY_PREFIX if is_query else NOMIC_DOC_PREFIX) + text
+    primary = os.getenv("OLLAMA_BASE_URL", "http://localhost:11435")
+    for url in (primary, "http://localhost:11434"):
+        try:
+            resp = litellm.embedding(model=EMBED_MODEL, input=[payload], api_base=url, timeout=30)
+            vec = resp.data[0]["embedding"]
+            if len(vec) != EMBED_DIM:
+                raise ValueError(f"expected {EMBED_DIM} dims, got {len(vec)}")
+            return vec
+        except Exception:
+            continue
+    raise RuntimeError("Ollama nomic-embed-text unreachable on both configured port and 11434.")
 
 
-def upsert_reference_chunk(
-    cursor,
-    source_title: str,
-    author: str,
-    publication_year: int,
-    document_category: str,
-    sector_domain: str,
-    chunk_index: int,
-    chunk_text: str,
-    metadata: Dict[str, Any],
-    vec_768: List[float],
-) -> None:
-    """Idempotently upserts a LlamaIndex node and its expanded 'window' JSONB metadata into Supabase."""
-    cursor.execute(
-        """
-        INSERT INTO raw.reference_knowledge_chunks (
-            source_title, author, publication_year, document_category,
-            sector_domain, chunk_index, chunk_text, metadata, embedding
-        )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::vector)
-        ON CONFLICT (source_title, chunk_index) DO UPDATE SET
-            chunk_text = EXCLUDED.chunk_text,
-            metadata = EXCLUDED.metadata,
-            embedding = EXCLUDED.embedding,
-            ingested_at = NOW();
-        """,
-        (
-            source_title,
-            author,
-            publication_year,
-            document_category,
-            sector_domain,
-            chunk_index,
-            chunk_text,
-            Json(metadata),
-            vec_768,
-        ),
-    )
+# --- database ----------------------------------------------------------------
+
+def get_supabase_connection():
+    """PostgreSQL connection to Supabase via the transaction pooler (port 6543)."""
+    url = os.getenv("SUPABASE_POOLER_URL")
+    if not url:
+        raise ValueError("Missing SUPABASE_POOLER_URL in .env file.")
+    return psycopg2.connect(url)
+
+
+UPSERT_SQL = """
+INSERT INTO raw.reference_knowledge_chunks (
+    source_title, author, publication_year, document_category, sector_domain,
+    chunk_index, chunk_text, metadata, embedding,
+    rights_status, source_sha256, page_start, page_end, library_path
+) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s, %s, %s, %s, %s)
+ON CONFLICT (source_title, chunk_index) DO UPDATE SET
+    chunk_text    = EXCLUDED.chunk_text,
+    metadata      = EXCLUDED.metadata,
+    embedding     = EXCLUDED.embedding,
+    rights_status = EXCLUDED.rights_status,
+    source_sha256 = EXCLUDED.source_sha256,
+    page_start    = EXCLUDED.page_start,
+    page_end      = EXCLUDED.page_end,
+    library_path  = EXCLUDED.library_path,
+    ingested_at   = NOW();
+"""
+
+
+def upsert_chunks(cursor, doc: Dict[str, Any], chunks: List[Dict[str, Any]], dry_run: bool) -> int:
+    written = 0
+    for idx, chunk in enumerate(chunks):
+        if not dry_run:
+            vec = embed(chunk["focal_text"])
+            cursor.execute(
+                UPSERT_SQL,
+                (
+                    doc["source_title"],
+                    doc["author"],
+                    doc["publication_year"],
+                    doc["document_category"],
+                    doc["sector_domain"],
+                    idx,
+                    chunk["focal_text"],
+                    Json({**chunk["metadata"], "window": chunk["window"]}),
+                    vec,
+                    doc["rights_status"],
+                    doc["source_sha256"],
+                    chunk["page_start"],
+                    chunk["page_end"],
+                    doc.get("library_path"),
+                ),
+            )
+        written += 1
+    return written
+
+
+def ingest(dry_run: bool = False) -> int:
+    total = 0
+    cursor = None
+    conn = None
+
+    if not dry_run:
+        conn = get_supabase_connection()
+        cursor = conn.cursor()
+
+    try:
+        # Phase 1 — seeded own-summary abstracts.
+        for seed in FOUNDATIONAL_MONOGRAPHS:
+            doc = {**seed, "source_sha256": sha256_text(seed["text"]), "library_path": None}
+            chunks = chunk_document(
+                [(1, seed["text"])], {"seed_monograph": True, "sector": seed["sector_domain"]}
+            )
+            print(f"[*] {seed['sector_domain']} seed: {seed['source_title'][:58]} -> {len(chunks)} chunk(s)")
+            total += upsert_chunks(cursor, doc, chunks, dry_run)
+            if conn:
+                conn.commit()
+
+        # Phase 2 — files, manifest-gated.
+        skipped: List[str] = []
+        if not VAULT_ROOT.exists():
+            print(f"[!] Vault directory missing: {VAULT_ROOT}")
+            manifest: Dict[str, Dict[str, Any]] = {}
+        else:
+            manifest = load_manifest()
+
+        for path in sorted(VAULT_ROOT.rglob("*")) if VAULT_ROOT.exists() else []:
+            if not path.is_file() or path.suffix.lower() not in (".pdf", ".txt", ".md"):
+                continue
+            rel = path.relative_to(VAULT_ROOT).as_posix()
+            entry = manifest.get(rel)
+
+            if entry is None:
+                skipped.append(f"{rel} (no manifest entry)")
+                continue
+            if entry.get("rights_status") not in ALLOWED_RIGHTS:
+                skipped.append(f"{rel} (rights_status={entry.get('rights_status')!r})")
+                continue
+            if not entry.get("author") or not int(entry.get("year") or 0):
+                skipped.append(f"{rel} (missing author/year)")
+                continue
+
+            pages = extract_pages(path)
+            if not pages:
+                skipped.append(f"{rel} (no extractable text)")
+                continue
+
+            doc = {
+                "source_title": entry["title"],
+                "author": entry["author"],
+                "publication_year": int(entry["year"]),
+                "document_category": entry.get("document_category", "EBOOK_OR_PAPER"),
+                "sector_domain": entry.get("sector_domain", "ALL"),
+                "rights_status": entry["rights_status"],
+                "source_sha256": sha256_file(path),
+                "library_path": rel,
+            }
+            chunks = chunk_document(
+                pages,
+                {"filename": path.name, "sector": doc["sector_domain"], "library_path": rel},
+            )
+            if not chunks:
+                skipped.append(f"{rel} (chunked to nothing)")
+                continue
+            if entry.get("source_sha256") and entry["source_sha256"] != doc["source_sha256"]:
+                print(f"[!] {rel}: hash differs from manifest — file changed, re-indexing.")
+
+            print(
+                f"[*] {rel}: {len(pages)}p -> {len(chunks)} chunks "
+                f"[{doc['rights_status']}] {doc['author'][:32]!r}"
+            )
+            total += upsert_chunks(cursor, doc, chunks, dry_run)
+            if conn:
+                conn.commit()
+
+        if skipped:
+            print("\n[!] Skipped (not indexed):")
+            for line in skipped:
+                print(f"    - {line}")
+
+        verb = "would index" if dry_run else "indexed"
+        print(f"\n[+] Done. {verb} {total} chunk(s).")
+        return total
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
 
 
 def ingest_reference_library() -> int:
-    """
-    Indexes foundational monographs + any PDF/TXT/MD files in data/raw/private_library/
-    using LlamaIndex Sentence-Window node parsing.
-    """
-    conn = get_supabase_connection()
-    cursor = conn.cursor()
-    total_chunks = 0
+    """Back-compat entry point — dags/cold_war_pipeline_dag.py imports this name."""
+    return ingest(dry_run=False)
 
-    try:
-        cursor.execute(
-            "SELECT source_title, chunk_index, metadata->>'rag_engine' FROM raw.reference_knowledge_chunks;"
-        )
-        # Skip chunks that have already been upgraded to LlamaIndex sentence-window metadata
-        existing_keys = {
-            (row[0], row[1]) for row in cursor.fetchall() if row[2] == "llamaindex_sentence_window"
-        }
-        print(f"[*] LlamaIndex RAG Radar: {len(existing_keys)} sentence-window nodes already in Vault.")
 
-        # Phase 1: Index foundational sector monographs with LlamaIndex Sentence-Window metadata
-        for item in FOUNDATIONAL_MONOGRAPHS:
-            key = (item["source_title"], 0)
-            if key in existing_keys:
-                print(f"  [SKIP] '{item['source_title'][:50]}...' already LlamaIndex-indexed.")
-                continue
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Ingest the private reference vault.")
+    ap.add_argument("--dry-run", action="store_true", help="parse and chunk without the DB or Ollama")
+    ap.add_argument("--build-manifest", action="store_true", help="scaffold manifest.json and exit")
+    args = ap.parse_args()
 
-            nodes_data = parse_with_llamaindex_sentence_window(
-                raw_text=item["text"],
-                doc_metadata={"seed_monograph": True, "sector": item["sector_domain"]},
-            )
-            node_item = nodes_data[0]
-            print(f"[*] LlamaIndex Sentence-Window Embedding [{item['sector_domain']}]: {item['source_title']}...")
-            vec = generate_chunk_embedding(node_item["focal_text"])
-            upsert_reference_chunk(
-                cursor=cursor,
-                source_title=item["source_title"],
-                author=item["author"],
-                publication_year=item["publication_year"],
-                document_category=item["document_category"],
-                sector_domain=item["sector_domain"],
-                chunk_index=0,
-                chunk_text=node_item["focal_text"],
-                metadata=node_item["metadata"],
-                vec_768=vec,
-            )
-            conn.commit()
-            total_chunks += 1
-
-        # Phase 2: Scan data/raw/private_library/{alpha,beta,gamma} for private e-books & papers
-        lib_root = PROJECT_ROOT / "data" / "raw" / "private_library"
-        if lib_root.exists():
-            for file_path in sorted(lib_root.rglob("*")):
-                if not file_path.is_file() or file_path.suffix.lower() not in (".pdf", ".txt", ".md"):
-                    continue
-
-                parent_folder = file_path.parent.name.upper()
-                sector = parent_folder if parent_folder in ("ALPHA", "BETA", "GAMMA") else "ALL"
-                title = file_path.stem.replace("_", " ").replace("-", " ").title()
-
-                raw_text = extract_text_from_private_file(file_path)
-                nodes_data = parse_with_llamaindex_sentence_window(
-                    raw_text=raw_text,
-                    doc_metadata={"filename": file_path.name, "sector": sector},
-                )
-                print(f"[*] LlamaIndex parsing '{title}' ({len(nodes_data)} window nodes, Sector {sector})...")
-
-                for idx, node_item in enumerate(nodes_data):
-                    if (title, idx) in existing_keys:
-                        continue
-                    vec = generate_chunk_embedding(node_item["focal_text"])
-                    upsert_reference_chunk(
-                        cursor=cursor,
-                        source_title=title,
-                        author="Private Archival Library",
-                        publication_year=0,
-                        document_category="EBOOK_OR_PAPER",
-                        sector_domain=sector,
-                        chunk_index=idx,
-                        chunk_text=node_item["focal_text"],
-                        metadata=node_item["metadata"],
-                        vec_768=vec,
-                    )
-                    total_chunks += 1
-                conn.commit()
-
-        print(f"\n[+] LlamaIndex Private RAG sync complete. Newly indexed/upgraded window nodes: {total_chunks}")
-        return total_chunks
-    finally:
-        cursor.close()
-        conn.close()
+    if args.build_manifest:
+        build_manifest()
+        return
+    ingest(dry_run=args.dry_run)
 
 
 if __name__ == "__main__":
-    ingest_reference_library()
+    main()

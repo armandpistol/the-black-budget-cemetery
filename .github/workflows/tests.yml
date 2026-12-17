@@ -1,0 +1,41 @@
+name: tests
+
+# These are pure unit tests: no database, no network, no API keys. They run on
+# every push so a broken import or a mis-read model chain is caught in minutes,
+# not at the next scheduled DAG run. Data assertions stay in dbt.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-test.txt
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-test.txt
+
+      - name: Unit tests
+        run: ./scripts/test.sh
+
+      # Guards the "no secrets required" property: if a test ever starts reading
+      # GROQ_API_KEY or SUPABASE_POOLER_URL, this run fails instead of quietly
+      # passing on a developer machine that happens to have a .env.
+      - name: Unit tests (no environment)
+        run: env -i PATH="$PATH" HOME="$HOME" ./scripts/test.sh

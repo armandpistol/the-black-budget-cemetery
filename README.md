@@ -75,6 +75,20 @@ Declassified Feeds (NARA API / RG-615 / FBI Vault / CIA / NSA / DoW / WHS / AARO
         └──────────────────────────────────────────┘
 ```
 
+## Tests
+
+Unit tests — no database, no network, no API keys:
+
+```bash
+./scripts/test.sh                        # python from PATH
+PYTHON=.venv/bin/python ./scripts/test.sh
+```
+
+Runs on every push and PR via `.github/workflows/tests.yml`, and again in a stripped
+environment so a test that starts needing a secret fails instead of silently passing.
+Data assertions are dbt singular tests in `cold_war_dbt/tests/` and run under `dbt test`
+against the real database — a different gate, deliberately.
+
 ## Project Status
 **v1.0 Legacy BI Proof-of-Concept (Completed — Tag: `v1.0-snowflake-poc`)**
 - [x] Dockerized Airflow orchestration + Tesseract OCR extraction

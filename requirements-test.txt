@@ -1,0 +1,12 @@
+# Minimal import surface for the unit tests in tests/.
+#
+# Deliberately NOT the full requirements.txt: the tests exercise classification,
+# reranking and the Groq model chain, none of which touch Gradio, OpenCV,
+# pdfplumber or dbt. Installing those would add ~200 MB to every CI run for no
+# coverage. Keep this list in sync with the module-level imports in
+# src/agents/sector_graph.py.
+litellm
+langgraph
+psycopg2-binary
+python-dotenv
+requests

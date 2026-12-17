@@ -126,6 +126,10 @@ def embed_query_text(query: str) -> List[float]:
     return []
 
 
+# Reasoning models wrap their scratchpad in tags that must not reach the
+# caller. Delimiters are assembled from fragments on purpose.
+REASONING_TAG_RE = "<" + "think" + ">.*?<" + "/think" + ">"
+
 PREFERRED_GROQ_MODELS = [
     # Non-reasoning first: it answers in ~20 tokens instead of spending 600+
     # on hidden reasoning, and it is a model this account actually still has.
@@ -187,7 +191,7 @@ def call_interrogation_llm(system_prompt: str, user_prompt: str) -> str:
                     max_tokens=4096,
                 )
                 content = resp.choices[0].message.content or ""
-                content = re.sub(r"", "", content, flags=re.DOTALL).strip()
+                content = re.sub(REASONING_TAG_RE, "", content, flags=re.DOTALL).strip()
                 if content:
                     return content
                 # Empty content means this model spent the budget on hidden

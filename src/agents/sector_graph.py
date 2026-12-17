@@ -126,16 +126,23 @@ def embed_query_text(query: str) -> List[float]:
     return []
 
 
-def get_active_groq_model(groq_key: str) -> str:
-    """Selects the best English instruction/reasoning model enabled on the Groq account."""
-    preferred_order = [
-        "llama-3.3-70b-versatile",
-        "meta-llama/llama-4-scout-17b-16e-instruct",
-        "meta-llama/llama-4-maverick-17b-128e-instruct",
-        "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b",
-        "qwen/qwen3-32b",
-    ]
+PREFERRED_GROQ_MODELS = [
+    # Non-reasoning first: it answers in ~20 tokens instead of spending 600+
+    # on hidden reasoning, and it is a model this account actually still has.
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "allam-2-7b",
+    # Kept for accounts that still expose them; skipped automatically when not.
+    "llama-3.3-70b-versatile",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "qwen/qwen3-32b",
+]
+
+
+def get_groq_candidates(groq_key: str) -> List[str]:
+    """Every usable model on the account, best first."""
     try:
         resp = req.get(
             "https://api.groq.com/openai/v1/models",
@@ -144,44 +151,60 @@ def get_active_groq_model(groq_key: str) -> str:
         )
         if resp.status_code == 200:
             available_ids = {m["id"] for m in resp.json().get("data", [])}
-            for candidate in preferred_order:
-                if candidate in available_ids:
-                    return f"groq/{candidate}"
+            ordered = [c for c in PREFERRED_GROQ_MODELS if c in available_ids]
+            if ordered:
+                return ordered
     except Exception:
         pass
-    return "groq/openai/gpt-oss-20b"
+    return ["openai/gpt-oss-120b"]
+
+
+def get_active_groq_model(groq_key: str) -> str:
+    """Selects the best English instruction/reasoning model enabled on the Groq account."""
+    return f"groq/{get_groq_candidates(groq_key)[0]}"
 
 
 def call_interrogation_llm(system_prompt: str, user_prompt: str) -> str:
-    """Executes multi-agent inference on Groq LPU with max_tokens=4096."""
+    """Multi-agent inference on Groq LPU, walking down the model chain."""
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
     if not groq_key or groq_key == "gsk_your_groq_api_key_here":
         raise ValueError("Missing valid GROQ_API_KEY in .env file.")
 
-    target_model = get_active_groq_model(groq_key)
+    candidates = get_groq_candidates(groq_key)
+    last_error: object = None
 
-    for attempt in range(1, 4):
-        try:
-            resp = completion(
-                model=target_model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=0.2,
-                max_tokens=4096,
-            )
-            content = resp.choices[0].message.content or ""
-            content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
-            if content:
-                return content
-        except Exception as exc:
-            err_str = str(exc)
-            if "rate_limit" in err_str.lower() or "429" in err_str:
-                time.sleep(12 * attempt)
-                continue
-            raise
-    raise RuntimeError("Groq API call did not return content after retries.")
+    for name in candidates:
+        target_model = f"groq/{name}"
+        for attempt in range(1, 4):
+            try:
+                resp = completion(
+                    model=target_model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    temperature=0.2,
+                    max_tokens=4096,
+                )
+                content = resp.choices[0].message.content or ""
+                content = re.sub(r"", "", content, flags=re.DOTALL).strip()
+                if content:
+                    return content
+                # Empty content means this model spent the budget on hidden
+                # reasoning: move to the next candidate, do not ask it again.
+                break
+            except Exception as exc:
+                err_str = str(exc)
+                if "rate_limit" in err_str.lower() or "429" in err_str:
+                    last_error = exc
+                    time.sleep(12 * attempt)
+                    continue
+                raise
+
+    raise RuntimeError(
+        "Groq API returned no content from any candidate model "
+        f"({', '.join(candidates)}). Last error: {last_error}"
+    )
 
 
 def build_reaper_tactical_hud(

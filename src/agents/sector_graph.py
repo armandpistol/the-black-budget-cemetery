@@ -264,6 +264,37 @@ def build_or_tsquery_string(query: str) -> str:
     return " OR ".join(words[:12]) if words else query
 
 
+def fetch_lore_text_mode(cursor, or_query: str, limit: int = 6) -> List[Dict[str, Any]]:
+    """
+    Lexical fallback for the private vault when Ollama is unreachable.
+
+    The previous version returned the first `limit` chunks ordered by chunk_id with a
+    hardcoded 0.850 similarity — text unrelated to the question, which the reranker
+    then ranked above genuine matches. This returns lexical overlap or nothing:
+    invented relevance is worse than an empty lore list.
+    """
+    cursor.execute(
+        """
+        SELECT
+            source_title, author, publication_year, sector_domain,
+            chunk_text, metadata,
+            ROUND(
+                ts_rank_cd(
+                    to_tsvector('english', coalesce(chunk_text, '')),
+                    websearch_to_tsquery('english', %s)
+                )::numeric, 3
+            ) AS similarity
+        FROM raw.reference_knowledge_chunks
+        WHERE to_tsvector('english', coalesce(chunk_text, ''))
+              @@ websearch_to_tsquery('english', %s)
+        ORDER BY similarity DESC, chunk_id ASC
+        LIMIT %s;
+        """,
+        (or_query, or_query, limit),
+    )
+    return [dict(r) for r in cursor.fetchall()]
+
+
 def hybrid_rerank_and_expand(
     query: str,
     candidate_cases: List[Dict[str, Any]],
@@ -389,19 +420,7 @@ def retrieve_dual_vault_node(state: InterrogationState) -> InterrogationState:
                 (or_query,),
             )
             raw_cases = [dict(r) for r in cursor.fetchall()]
-
-            cursor.execute(
-                """
-                SELECT
-                    source_title, author, publication_year, sector_domain,
-                    chunk_text, metadata,
-                    0.850 AS similarity
-                FROM raw.reference_knowledge_chunks
-                ORDER BY chunk_id ASC
-                LIMIT 6;
-                """
-            )
-            raw_lore = [dict(r) for r in cursor.fetchall()]
+            raw_lore = fetch_lore_text_mode(cursor, or_query)
     finally:
         cursor.close()
         conn.close()

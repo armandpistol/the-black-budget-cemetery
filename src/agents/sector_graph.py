@@ -26,8 +26,6 @@ from dotenv import load_dotenv
 from langgraph.graph import END, StateGraph
 import litellm
 from litellm import completion, embedding
-from llama_index.core.postprocessor import MetadataReplacementPostProcessor
-from llama_index.core.schema import NodeWithScore, TextNode
 import psycopg2
 from psycopg2.extras import RealDictCursor
 import requests as req
@@ -266,7 +264,7 @@ def build_or_tsquery_string(query: str) -> str:
     return " OR ".join(words[:12]) if words else query
 
 
-def llamaindex_hybrid_rerank_and_expand(
+def hybrid_rerank_and_expand(
     query: str,
     candidate_cases: List[Dict[str, Any]],
     candidate_lore: List[Dict[str, Any]],
@@ -274,15 +272,16 @@ def llamaindex_hybrid_rerank_and_expand(
     top_k_lore: int = 3,
 ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
-    LlamaIndex Path 2 (Hybrid Reranker + MetadataReplacementPostProcessor):
-    1. Wraps initial Supabase candidate rows into LlamaIndex TextNode / NodeWithScore objects.
-    2. Reranks candidates by fusing base vector/SQL similarity with query keyword density & telemetry richness.
-    3. Applies MetadataReplacementPostProcessor(target_metadata_key='window') to expand Private RAG lore chunks.
+    Hybrid rerank + window expansion, deliberately dependency-free.
+
+    1. Cases: fuse vector similarity with query-keyword density and telemetry richness.
+    2. Lore: expand each chunk from its focal passage to the stored context window
+       (metadata.window, written by reference_rag_loader) and rerank by keyword hits.
     """
     q_terms = [w for w in re.findall(r"[a-zA-Z0-9]{3,}", query.lower()) if w not in {"the", "and", "compare", "with"}]
 
-    # Stage 1: Rerank Primary Forensic Vault Candidates (12 -> top_k_cases)
-    scored_case_nodes: List[tuple[float, Dict[str, Any]]] = []
+    # Stage 1: rerank primary forensic vault candidates (wide pool -> top_k_cases)
+    scored_cases: List[tuple[float, Dict[str, Any]]] = []
     for row in candidate_cases:
         base_sim = float(row.get("similarity") or 0.0)
         haystack = f"{row.get('nara_id', '')} {row.get('document_title', '')} {row.get('transcript_excerpt', '')}".lower()
@@ -293,52 +292,38 @@ def llamaindex_hybrid_rerank_and_expand(
         hybrid_score = round(min(0.999, base_sim + lexical_boost + telemetry_boost), 3)
         row_copy = dict(row)
         row_copy["similarity"] = hybrid_score
+        scored_cases.append((hybrid_score, row_copy))
 
-        node = TextNode(text=row_copy.get("transcript_excerpt", ""), id_=str(row_copy.get("nara_id", "")))
-        _ = NodeWithScore(node=node, score=hybrid_score)
-        scored_case_nodes.append((hybrid_score, row_copy))
+    scored_cases.sort(key=lambda x: x[0], reverse=True)
+    reranked_cases = [item for _, item in scored_cases[:top_k_cases]]
 
-    scored_case_nodes.sort(key=lambda x: x[0], reverse=True)
-    reranked_cases = [item[1] for item in scored_case_nodes[:top_k_cases]]
-
-    # Stage 2: Expand Sentence Windows on Private RAG Chunks via LlamaIndex MetadataReplacementPostProcessor
-    postprocessor = MetadataReplacementPostProcessor(target_metadata_key="window")
-    lore_nodes: List[NodeWithScore] = []
-    lore_lookup: Dict[str, Dict[str, Any]] = {}
-
-    for idx, lore in enumerate(candidate_lore):
-        node_id = f"lore_{idx}"
+    # Stage 2: expand private RAG chunks to their stored window, then rerank.
+    # A missing window key means "focal passage is all there is".
+    scored_lore: List[tuple[float, Dict[str, Any]]] = []
+    for lore in candidate_lore:
         meta = lore.get("metadata") if isinstance(lore.get("metadata"), dict) else {}
-        text_node = TextNode(
-            id_=node_id,
-            text=str(lore.get("chunk_text", "")),
-            metadata={"window": meta.get("window", lore.get("chunk_text", ""))},
-        )
+        focal = str(lore.get("chunk_text", ""))
+        expanded = str(meta["window"]) if "window" in meta else focal
+
         base_score = float(lore.get("similarity") or 0.5)
-        lore_hits = sum(1 for term in q_terms if term in str(lore.get("chunk_text", "")).lower())
+        lore_hits = sum(1 for term in q_terms if term in focal.lower())
         final_lore_score = round(min(0.999, base_score + (lore_hits * 0.04)), 3)
 
-        lore_nodes.append(NodeWithScore(node=text_node, score=final_lore_score))
         lore_copy = dict(lore)
+        lore_copy["chunk_text"] = expanded
         lore_copy["similarity"] = final_lore_score
-        lore_lookup[node_id] = lore_copy
+        scored_lore.append((final_lore_score, lore_copy))
 
-    expanded_nodes = postprocessor.postprocess_nodes(lore_nodes)
-    expanded_nodes.sort(key=lambda n: float(n.score or 0.0), reverse=True)
-
-    reranked_lore: List[Dict[str, Any]] = []
-    for n in expanded_nodes[:top_k_lore]:
-        item = lore_lookup[n.node.node_id]
-        item["chunk_text"] = n.node.get_content()
-        reranked_lore.append(item)
+    scored_lore.sort(key=lambda x: x[0], reverse=True)
+    reranked_lore = [item for _, item in scored_lore[:top_k_lore]]
 
     return reranked_cases, reranked_lore
 
 
 def retrieve_dual_vault_node(state: InterrogationState) -> InterrogationState:
     """
-    Node 1 (R.E.A.P.E.R. [MOD-0] Retrieval, LlamaIndex Window Expansion & Hybrid Reranker):
-    Fetches a wide candidate pool (LIMIT 12) from Supabase and reranks to the Top 6 via LlamaIndex.
+    Node 1 (R.E.A.P.E.R. [MOD-0] Retrieval, window expansion + hybrid reranker):
+    Fetches a wide candidate pool (LIMIT 12) from Supabase and reranks to the Top 6.
     """
     query = state["query"]
     mode = state.get("sector_mode", "AUTO").upper()
@@ -421,7 +406,7 @@ def retrieve_dual_vault_node(state: InterrogationState) -> InterrogationState:
         cursor.close()
         conn.close()
 
-    vault_cases, rag_lore = llamaindex_hybrid_rerank_and_expand(
+    vault_cases, rag_lore = hybrid_rerank_and_expand(
         query=query,
         candidate_cases=raw_cases,
         candidate_lore=raw_lore,

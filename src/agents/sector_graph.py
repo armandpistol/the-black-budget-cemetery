@@ -95,6 +95,13 @@ class InterrogationState(TypedDict):
     final_response: str
 
 
+# nomic-embed-text is asymmetric: documents are stored as "search_document: …"
+# (see src/ingestion/reference_rag_loader.py) and queries must carry the matching
+# "search_query: " prefix, or the two are compared across different subspaces.
+# Duplicated rather than imported so the agent process does not pull the PDF stack.
+NOMIC_QUERY_PREFIX = "search_query: "
+
+
 def get_db_connection():
     """Opens a connection to Supabase via Transaction Pooler (Port 6543)."""
     pooler_url = os.getenv("SUPABASE_POOLER_URL")
@@ -104,17 +111,27 @@ def get_db_connection():
 
 
 def embed_query_text(query: str) -> List[float]:
-    """3-Tier Embedding Cascade (274 MB nomic-embed-text -> Native SQL fallback)."""
-    primary_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11435")
+    """3-Tier embedding cascade (274 MB nomic-embed-text -> native SQL fallback).
+
+    The query is prefixed with "search_query: " to match the "search_document: "
+    convention every stored vector uses. Without it, similarity is computed across
+    two different embedding subspaces: no error, just quietly worse ranking.
+    """
+    # OLLAMA_BASE_URL is the docker service name in the pipeline ("http://ollama:11434"),
+    # which does not resolve on the host. The old guard appended localhost only when
+    # "11434" was absent from the URL, so the docker name suppressed the only working
+    # fallback and this returned [] with no error. Always keep localhost on the list.
+    primary_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
     candidate_urls = [primary_url]
-    if "11434" not in primary_url:
-        candidate_urls.append("http://localhost:11434")
+    for extra in ("http://localhost:11434", "http://localhost:11435"):
+        if extra not in candidate_urls:
+            candidate_urls.append(extra)
 
     for url in candidate_urls:
         try:
             resp = embedding(
                 model="ollama/nomic-embed-text",
-                input=[query],
+                input=[NOMIC_QUERY_PREFIX + query],
                 api_base=url,
                 timeout=3,
             )

@@ -332,17 +332,22 @@ def chunk_document(pages: List[Tuple[int, str]], doc_meta: Dict[str, Any]) -> Li
 def embed(text: str, *, is_query: bool = False) -> List[float]:
     """Nomic requires asymmetric prefixes; retrieval must call with is_query=True."""
     payload = (NOMIC_QUERY_PREFIX if is_query else NOMIC_DOC_PREFIX) + text
-    primary = os.getenv("OLLAMA_BASE_URL", "http://localhost:11435")
-    for url in (primary, "http://localhost:11434"):
+    primary = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    # Try the configured URL, then the local default once. Deduped so the default
+    # is not retried when OLLAMA_BASE_URL already points at it.
+    candidates = list(dict.fromkeys((primary, "http://localhost:11434")))
+    for url in candidates:
         try:
             resp = litellm.embedding(model=EMBED_MODEL, input=[payload], api_base=url, timeout=30)
             vec = resp.data[0]["embedding"]
-            if len(vec) != EMBED_DIM:
-                raise ValueError(f"expected {EMBED_DIM} dims, got {len(vec)}")
-            return vec
         except Exception:
             continue
-    raise RuntimeError("Ollama nomic-embed-text unreachable on both configured port and 11434.")
+        if len(vec) != EMBED_DIM:
+            # Outside the try on purpose: a wrong-dimension vector is not an
+            # unreachable server, and must not be masked as one.
+            raise ValueError(f"expected {EMBED_DIM} dims, got {len(vec)}")
+        return vec
+    raise RuntimeError(f"Ollama nomic-embed-text unreachable on {', '.join(candidates)}.")
 
 
 # --- database ----------------------------------------------------------------

@@ -122,10 +122,7 @@ def embed_query_text(query: str) -> List[float]:
     # "11434" was absent from the URL, so the docker name suppressed the only working
     # fallback and this returned [] with no error. Always keep localhost on the list.
     primary_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-    candidate_urls = [primary_url]
-    for extra in ("http://localhost:11434", "http://localhost:11435"):
-        if extra not in candidate_urls:
-            candidate_urls.append(extra)
+    candidate_urls = list(dict.fromkeys((primary_url, "http://localhost:11434")))
 
     for url in candidate_urls:
         try:

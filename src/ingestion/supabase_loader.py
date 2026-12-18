@@ -154,7 +154,8 @@ def upsert_forensic_record(
 
 def ingest_single_document(source_path: str, nara_id: str, source_archive: str = "NARA-595466") -> None:
     """End-to-end in-memory pipeline: Manifest -> Vision LLM -> Embedding -> Supabase PostGIS/pgvector."""
-    ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11435")
+    # 11435 has never had a listener on this host; 11434 is the real Ollama port.
+    ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
     conn = get_supabase_connection()
     cursor = conn.cursor()
 

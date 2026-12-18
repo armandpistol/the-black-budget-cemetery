@@ -65,5 +65,44 @@ services:
     restart: "no"
     command: bash -c "airflow db upgrade && (airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@example.com || true)"
 
+  # Host-side Ollama, promoted from a hand-run container to a declared service.
+  # Why: the old container was attached to this project's network by hand, so a
+  # `docker compose down` would sever that attachment and every container-side AI
+  # call would DNS-fail on the next `up` — with no error until a DAG ran.
+  # The `ollama` named volume is EXTERNAL: ~11 GB of weights live there. Reuse it;
+  # never let compose create a fresh one.
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    restart: unless-stopped
+    ports:
+      # Loopback only — the inference API stays off the LAN.
+      - "127.0.0.1:11434:11434"
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+      # Keep weights resident; the host has 61 GB of RAM and a 6 GB VRAM ceiling.
+      OLLAMA_KEEP_ALIVE: "-1"
+    volumes:
+      - ollama_models:/root/.ollama
+    # Deliberately NOT in airflow-common's depends_on: a GPU or model failure must
+    # never block Airflow from starting.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      # `ollama list` exercises the server, not just the binary.
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
 volumes:
   postgres_db_volume:
+  ollama_models:
+    external: true
+    name: ollama

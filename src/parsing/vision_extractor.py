@@ -295,7 +295,8 @@ def extract_document_intelligence(
     nara_id: str = "NARA-595466-09204",
     dpi: int = 150,
     max_pages: int = 1,
-    ollama_base_url: str = "http://localhost:11435",
+    # 11435 has never had a listener on this host; 11434 is the real Ollama port.
+    ollama_base_url: str = "http://localhost:11434",
 ) -> BlackBudgetCemeterySchema:
     """
     Tri-Modal router: streams Documents (.pdf/.jpg), Video Keyframes (.mp4), or Audio Tapes (.mp3/.wav)

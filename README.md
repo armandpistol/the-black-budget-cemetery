@@ -105,4 +105,4 @@ against the real database — a different gate, deliberately.
 - [x] `LangGraph` + hybrid-reranked 3-Sector agentic workflow & `R.E.A.P.E.R. [MOD-0]` UI (`Gradio`)
 
 ## Author
-Built by Armand Pistol — Systems & AI Engineer, former Law Enforcement Officer (`armandpistol.dev`).
+Built by Armand Pistol — AI Systems Engineer, former Law Enforcement Officer (`armandpistol.dev`).
